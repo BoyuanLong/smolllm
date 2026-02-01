@@ -4,12 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-smolllm - (Add project description here as code is added)
+smolllm - A small language model pretraining project using the fineweb-edu dataset.
 
 ## Build & Development Commands
 
-(Add commands as the project develops)
+```bash
+# Install dependencies (creates .venv automatically)
+uv sync
 
-## Architecture
+# Download dataset shards (default: 1 shard)
+uv run python smolllm/dataset.py --num_shards 10
+```
 
-(Add architecture notes as the codebase grows)
+## Data
+
+Uses the `karpathy/fineweb-edu-100b-shuffle` dataset from Hugging Face. Data is downloaded to `data/` directory as parquet files.
