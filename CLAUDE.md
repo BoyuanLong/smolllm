@@ -18,6 +18,9 @@ uv run python -m smolllm.dataset --num_shards 10
 # Train tokenizer (default: vocab_size=8192, uses all shards)
 uv run python -m smolllm.train_tokenizer --vocab_size 8192 --num_shards 1
 
+# Evaluate tokenizer (roundtrip accuracy and compression)
+uv run python -m smolllm.eval_tokenizer checkpoints/tokenizer.json --dataset data/shard_00000.parquet
+
 # Run tests
 uv run pytest tests/ -v
 ```
