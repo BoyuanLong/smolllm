@@ -399,3 +399,56 @@ class TestTokenizerRoundtrip:
         tokenizer.train(sample_corpus, vocab_size=280)
         text = "goodbye universe"
         assert tokenizer.decode(tokenizer.encode(text)) == text
+
+
+class TestTokenizerSaveLoad:
+    """Tests for tokenizer save/load functionality."""
+
+    def test_save_load_roundtrip(self, sample_corpus, tmp_path):
+        """Saved and loaded tokenizer should produce same results."""
+        # Train and save
+        t1 = Tokenizer()
+        t1.train(sample_corpus, vocab_size=280)
+        save_path = tmp_path / "tokenizer.json"
+        t1.save(str(save_path))
+
+        # Load
+        t2 = Tokenizer.load(str(save_path))
+
+        # Compare
+        assert t1.merges == t2.merges
+        assert t1.vocab == t2.vocab
+
+    def test_loaded_tokenizer_encodes_correctly(self, sample_corpus, tmp_path):
+        """Loaded tokenizer should encode text identically."""
+        t1 = Tokenizer()
+        t1.train(sample_corpus, vocab_size=280)
+        save_path = tmp_path / "tokenizer.json"
+        t1.save(str(save_path))
+
+        t2 = Tokenizer.load(str(save_path))
+
+        text = "hello world"
+        assert t1.encode(text) == t2.encode(text)
+
+    def test_loaded_tokenizer_decodes_correctly(self, sample_corpus, tmp_path):
+        """Loaded tokenizer should decode tokens identically."""
+        t1 = Tokenizer()
+        t1.train(sample_corpus, vocab_size=280)
+        save_path = tmp_path / "tokenizer.json"
+        t1.save(str(save_path))
+
+        t2 = Tokenizer.load(str(save_path))
+
+        tokens = t1.encode("hello world")
+        assert t1.decode(tokens) == t2.decode(tokens)
+
+    def test_save_creates_file(self, sample_corpus, tmp_path):
+        """save should create a JSON file."""
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+        save_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(save_path))
+
+        assert save_path.exists()
+        assert save_path.stat().st_size > 0

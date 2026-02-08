@@ -13,7 +13,13 @@ smolllm - A small language model pretraining project using the fineweb-edu datas
 uv sync
 
 # Download dataset shards (default: 1 shard)
-uv run python smolllm/dataset.py --num_shards 10
+uv run python -m smolllm.dataset --num_shards 10
+
+# Train tokenizer (default: vocab_size=8192, uses all shards)
+uv run python -m smolllm.train_tokenizer --vocab_size 8192 --num_shards 1
+
+# Run tests
+uv run pytest tests/ -v
 ```
 
 ## Data

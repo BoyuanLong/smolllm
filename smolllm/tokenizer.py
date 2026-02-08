@@ -276,6 +276,49 @@ class Tokenizer:
 
         return tokens
 
+    def save(self, path: str) -> None:
+        """Save the tokenizer to a JSON file.
+
+        Args:
+            path: Path to save the tokenizer (e.g., 'tokenizer.json').
+        """
+        import json
+
+        data = {
+            "merges": [[list(pair), token_id] for pair, token_id in self.merges.items()],
+            "vocab_size": len(self.vocab),
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+    @classmethod
+    def load(cls, path: str) -> "Tokenizer":
+        """Load a tokenizer from a JSON file.
+
+        Args:
+            path: Path to the saved tokenizer file.
+
+        Returns:
+            A Tokenizer instance with loaded merges and vocab.
+        """
+        import json
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        tokenizer = cls()
+        # Initialize base vocab
+        tokenizer.vocab = {i: bytes([i]) for i in range(256)}
+        tokenizer.merges = {}
+
+        # Reconstruct merges and vocab
+        for pair_list, token_id in data["merges"]:
+            pair = (pair_list[0], pair_list[1])
+            tokenizer.merges[pair] = token_id
+            tokenizer.vocab[token_id] = tokenizer.vocab[pair[0]] + tokenizer.vocab[pair[1]]
+
+        return tokenizer
+
     def decode(self, tokens: list[int]) -> str:
         """Decode token IDs back to text."""
         if not tokens:
