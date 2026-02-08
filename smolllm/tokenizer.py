@@ -1,0 +1,300 @@
+"""BPE Tokenizer implementation with GPT-4 regex pattern."""
+
+from __future__ import annotations
+
+import heapq
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Union
+
+import regex
+
+# GPT-4 regex pattern for pre-tokenization
+GPT4_SPLIT_PATTERN = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
+
+
+@dataclass
+class Word:
+    """Represents a word as a mutable sequence of tokens with frequency."""
+
+    tokens: list[int]
+    frequency: int
+
+    def get_pairs(self) -> list[tuple[int, int]]:
+        """Return all adjacent token pairs in this word."""
+        if len(self.tokens) < 2:
+            return []
+        return [(self.tokens[i], self.tokens[i + 1]) for i in range(len(self.tokens) - 1)]
+
+    def merge_pair(self, pair: tuple[int, int], new_token: int) -> list[tuple[int, int]]:
+        """Merge all occurrences of pair into new_token. Returns newly created pairs."""
+        new_pairs = []
+        i = 0
+        new_tokens = []
+
+        while i < len(self.tokens):
+            if i < len(self.tokens) - 1 and (self.tokens[i], self.tokens[i + 1]) == pair:
+                # Record new pair with previous token
+                if new_tokens:
+                    new_pairs.append((new_tokens[-1], new_token))
+                new_tokens.append(new_token)
+                i += 2
+            else:
+                # Record new pair if we just added a merged token
+                if new_tokens and i > 0 and new_tokens[-1] == new_token:
+                    new_pairs.append((new_token, self.tokens[i]))
+                new_tokens.append(self.tokens[i])
+                i += 1
+
+        self.tokens = new_tokens
+        return new_pairs
+
+
+@dataclass
+class PairTracker:
+    """Tracks pair frequencies and word associations with heap-based selection."""
+
+    pair_freq: dict[tuple[int, int], int] = field(default_factory=lambda: defaultdict(int))
+    pair_to_words: dict[tuple[int, int], set[int]] = field(default_factory=lambda: defaultdict(set))
+    heap: list[tuple[int, tuple[int, int]]] = field(default_factory=list)
+
+    def add_pair(self, pair: tuple[int, int], word_idx: int, word_freq: int) -> None:
+        """Add a pair occurrence from a word."""
+        self.pair_freq[pair] += word_freq
+        self.pair_to_words[pair].add(word_idx)
+
+    def remove_pair(self, pair: tuple[int, int], word_idx: int, word_freq: int) -> None:
+        """Remove a pair occurrence from a word."""
+        self.pair_freq[pair] -= word_freq
+        self.pair_to_words[pair].discard(word_idx)
+        if self.pair_freq[pair] <= 0:
+            del self.pair_freq[pair]
+            del self.pair_to_words[pair]
+
+    def build_heap(self) -> None:
+        """Build max-heap from current pair frequencies."""
+        self.heap = [(-freq, pair) for pair, freq in self.pair_freq.items()]
+        heapq.heapify(self.heap)
+
+    def push_pair(self, pair: tuple[int, int]) -> None:
+        """Push a pair onto the heap with its current frequency."""
+        if pair in self.pair_freq:
+            heapq.heappush(self.heap, (-self.pair_freq[pair], pair))
+
+    def pop_best_pair(self) -> tuple[tuple[int, int], int] | None:
+        """Pop the highest frequency pair, using lazy deletion for stale entries."""
+        while self.heap:
+            neg_freq, pair = heapq.heappop(self.heap)
+            freq = -neg_freq
+            # Check if this entry is stale (frequency changed or pair removed)
+            if pair in self.pair_freq and self.pair_freq[pair] == freq:
+                return pair, freq
+        return None
+
+
+class Tokenizer:
+    """BPE Tokenizer with GPT-4 regex pattern and parallel training."""
+
+    def __init__(self):
+        self.merges: dict[tuple[int, int], int] = {}
+        self.vocab: dict[int, bytes] = {}
+        self._pattern = regex.compile(GPT4_SPLIT_PATTERN)
+
+    def _parse_corpus(self, corpus: str) -> dict[bytes, int]:
+        """Parse a single corpus string into word frequencies."""
+        if not corpus:
+            return {}
+
+        # Use process pool for CPU-bound regex matching on large corpora
+        chunk_size = 100000
+        if len(corpus) > chunk_size:
+            chunks = [corpus[i : i + chunk_size] for i in range(0, len(corpus), chunk_size)]
+            with ProcessPoolExecutor() as executor:
+                chunk_results = list(executor.map(_parse_chunk, chunks))
+            # Merge frequency counts from all chunks
+            word_freq: dict[bytes, int] = defaultdict(int)
+            for chunk_freq in chunk_results:
+                for word_bytes, freq in chunk_freq.items():
+                    word_freq[word_bytes] += freq
+            return dict(word_freq)
+        else:
+            return _parse_chunk(corpus)
+
+    def _parse_texts(self, texts: Iterable[str], batch_size: int = 1000) -> dict[bytes, int]:
+        """Parse multiple texts into word frequencies, processing in batches."""
+        word_freq: dict[bytes, int] = defaultdict(int)
+
+        # Collect texts into batches for parallel processing
+        batch: list[str] = []
+        for text in texts:
+            batch.append(text)
+            if len(batch) >= batch_size:
+                with ProcessPoolExecutor() as executor:
+                    batch_results = list(executor.map(_parse_chunk, batch))
+                for chunk_freq in batch_results:
+                    for word_bytes, freq in chunk_freq.items():
+                        word_freq[word_bytes] += freq
+                batch = []
+
+        # Process remaining texts
+        if batch:
+            with ProcessPoolExecutor() as executor:
+                batch_results = list(executor.map(_parse_chunk, batch))
+            for chunk_freq in batch_results:
+                for word_bytes, freq in chunk_freq.items():
+                    word_freq[word_bytes] += freq
+
+        return dict(word_freq)
+
+    def train(
+        self, corpus: Union[str, Iterable[str]], vocab_size: int, batch_size: int = 1000
+    ) -> dict[tuple[int, int], int]:
+        """Train the tokenizer on a corpus to learn merge rules.
+
+        Args:
+            corpus: Either a single string or an iterable of strings (e.g., file iterator).
+            vocab_size: Target vocabulary size (256 base bytes + merges).
+            batch_size: Number of texts to process in parallel when corpus is an iterator.
+
+        Returns:
+            Dictionary mapping byte pairs to merged token IDs.
+        """
+        # Initialize vocab with byte values
+        self.vocab = {i: bytes([i]) for i in range(256)}
+        self.merges = {}
+
+        if vocab_size <= 256:
+            return self.merges
+
+        # Parse corpus into word frequencies
+        if isinstance(corpus, str):
+            word_freq = self._parse_corpus(corpus)
+        else:
+            word_freq = self._parse_texts(corpus, batch_size=batch_size)
+
+        if not word_freq:
+            return self.merges
+
+        # Convert word frequencies to Word objects
+        words = [
+            Word(tokens=list(word_bytes), frequency=freq)
+            for word_bytes, freq in word_freq.items()
+        ]
+
+        # Build initial pair tracking structures
+        tracker = PairTracker()
+        self._build_pair_tracker(words, tracker)
+        tracker.build_heap()
+
+        # Main merge loop
+        num_merges = vocab_size - 256
+        for merge_idx in range(num_merges):
+            result = tracker.pop_best_pair()
+            if result is None:
+                break
+
+            pair, freq = result
+            new_token = 256 + merge_idx
+            self.merges[pair] = new_token
+            self.vocab[new_token] = self.vocab[pair[0]] + self.vocab[pair[1]]
+
+            # Get words containing this pair
+            word_indices = list(tracker.pair_to_words.get(pair, set()))
+            affected_pairs: set[tuple[int, int]] = set()
+
+            for word_idx in word_indices:
+                word = words[word_idx]
+                # Remove old pairs from tracker
+                old_pairs = word.get_pairs()
+                for old_pair in old_pairs:
+                    tracker.remove_pair(old_pair, word_idx, word.frequency)
+
+                # Merge pair in word
+                new_pairs = word.merge_pair(pair, new_token)
+
+                # Add new pairs to tracker
+                current_pairs = word.get_pairs()
+                for new_pair in current_pairs:
+                    tracker.add_pair(new_pair, word_idx, word.frequency)
+                    affected_pairs.add(new_pair)
+
+            # Push affected pairs back to heap
+            for affected_pair in affected_pairs:
+                tracker.push_pair(affected_pair)
+
+        return self.merges
+
+    def _build_pair_tracker(self, words: list[Word], tracker: PairTracker) -> None:
+        """Build pair tracking structures from words."""
+        # Use thread pool for memory-sharing (workers reference shared words list)
+        if len(words) > 1000:
+            num_workers = 4
+            chunk_size = len(words) // num_workers + 1
+            chunks = [(i, min(i + chunk_size, len(words))) for i in range(0, len(words), chunk_size)]
+
+            def process_chunk(chunk_range: tuple[int, int]) -> list[tuple[tuple[int, int], int, int]]:
+                start, end = chunk_range
+                results = []
+                for word_idx in range(start, end):
+                    word = words[word_idx]
+                    for pair in word.get_pairs():
+                        results.append((pair, word_idx, word.frequency))
+                return results
+
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                chunk_results = list(executor.map(process_chunk, chunks))
+
+            for results in chunk_results:
+                for pair, word_idx, freq in results:
+                    tracker.add_pair(pair, word_idx, freq)
+        else:
+            for word_idx, word in enumerate(words):
+                for pair in word.get_pairs():
+                    tracker.add_pair(pair, word_idx, word.frequency)
+
+    def encode(self, text: str) -> list[int]:
+        """Encode text into token IDs."""
+        if not text:
+            return []
+
+        # Split text using regex pattern (preserve order, don't deduplicate)
+        tokens = []
+        for match in self._pattern.finditer(text):
+            word_bytes = match.group().encode("utf-8")
+            word_tokens = list(word_bytes)
+            # Apply merges in order
+            for pair, new_token in self.merges.items():
+                i = 0
+                while i < len(word_tokens) - 1:
+                    if (word_tokens[i], word_tokens[i + 1]) == pair:
+                        word_tokens = word_tokens[:i] + [new_token] + word_tokens[i + 2 :]
+                    else:
+                        i += 1
+            tokens.extend(word_tokens)
+
+        return tokens
+
+    def decode(self, tokens: list[int]) -> str:
+        """Decode token IDs back to text."""
+        if not tokens:
+            return ""
+
+        def get_bytes(t: int) -> bytes:
+            if t in self.vocab:
+                return self.vocab[t]
+            return bytes([t])
+
+        byte_sequence = b"".join(get_bytes(t) for t in tokens)
+        return byte_sequence.decode("utf-8", errors="replace")
+
+
+def _parse_chunk(corpus: str) -> dict[bytes, int]:
+    """Parse a chunk of corpus and return word frequency counts."""
+    pattern = regex.compile(GPT4_SPLIT_PATTERN)
+    word_freq: dict[bytes, int] = defaultdict(int)
+    for match in pattern.finditer(corpus):
+        word_bytes = match.group().encode("utf-8")
+        word_freq[word_bytes] += 1
+    return word_freq
