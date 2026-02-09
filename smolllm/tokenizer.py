@@ -254,6 +254,37 @@ class Tokenizer:
                 for pair in word.get_pairs():
                     tracker.add_pair(pair, word_idx, word.frequency)
 
+    def _encode_word(self, word_bytes: bytes) -> list[int]:
+        """Encode a single word using BPE with min-rank merging."""
+        if not word_bytes:
+            return []
+
+        tokens = list(word_bytes)
+
+        while len(tokens) >= 2:
+            # Find the pair with minimum rank (earliest merge)
+            min_rank = float("inf")
+            min_idx = -1
+
+            for i in range(len(tokens) - 1):
+                pair = (tokens[i], tokens[i + 1])
+                if pair in self.merges:
+                    rank = self.merges[pair]
+                    if rank < min_rank:
+                        min_rank = rank
+                        min_idx = i
+
+            # No more merges possible
+            if min_idx == -1:
+                break
+
+            # Merge the pair with minimum rank
+            pair = (tokens[min_idx], tokens[min_idx + 1])
+            new_token = self.merges[pair]
+            tokens = tokens[:min_idx] + [new_token] + tokens[min_idx + 2:]
+
+        return tokens
+
     def encode(self, text: str) -> list[int]:
         """Encode text into token IDs."""
         if not text:
@@ -263,18 +294,21 @@ class Tokenizer:
         tokens = []
         for match in self._pattern.finditer(text):
             word_bytes = match.group().encode("utf-8")
-            word_tokens = list(word_bytes)
-            # Apply merges in order
-            for pair, new_token in self.merges.items():
-                i = 0
-                while i < len(word_tokens) - 1:
-                    if (word_tokens[i], word_tokens[i + 1]) == pair:
-                        word_tokens = word_tokens[:i] + [new_token] + word_tokens[i + 2 :]
-                    else:
-                        i += 1
+            word_tokens = self._encode_word(word_bytes)
             tokens.extend(word_tokens)
 
         return tokens
+
+    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+        """Encode multiple texts.
+
+        Args:
+            texts: List of texts to encode.
+
+        Returns:
+            List of token ID lists.
+        """
+        return [self.encode(text) for text in texts]
 
     def save(self, path: str) -> None:
         """Save the tokenizer to a JSON file.
@@ -331,6 +365,54 @@ class Tokenizer:
 
         byte_sequence = b"".join(get_bytes(t) for t in tokens)
         return byte_sequence.decode("utf-8", errors="replace")
+
+
+def _encode_word_standalone(word_bytes: bytes, merges: dict[tuple[int, int], int]) -> list[int]:
+    """Encode a single word using BPE with min-rank merging (standalone function for multiprocessing)."""
+    if not word_bytes:
+        return []
+
+    tokens = list(word_bytes)
+
+    while len(tokens) >= 2:
+        # Find the pair with minimum rank (earliest merge)
+        min_rank = float("inf")
+        min_idx = -1
+
+        for i in range(len(tokens) - 1):
+            pair = (tokens[i], tokens[i + 1])
+            if pair in merges:
+                rank = merges[pair]
+                if rank < min_rank:
+                    min_rank = rank
+                    min_idx = i
+
+        # No more merges possible
+        if min_idx == -1:
+            break
+
+        # Merge the pair with minimum rank
+        pair = (tokens[min_idx], tokens[min_idx + 1])
+        new_token = merges[pair]
+        tokens = tokens[:min_idx] + [new_token] + tokens[min_idx + 2:]
+
+    return tokens
+
+
+def _encode_single(args: tuple[str, dict[tuple[int, int], int]]) -> list[int]:
+    """Encode a single text (for multiprocessing)."""
+    text, merges = args
+    if not text:
+        return []
+
+    pattern = regex.compile(GPT4_SPLIT_PATTERN)
+    tokens = []
+    for match in pattern.finditer(text):
+        word_bytes = match.group().encode("utf-8")
+        word_tokens = _encode_word_standalone(word_bytes, merges)
+        tokens.extend(word_tokens)
+
+    return tokens
 
 
 def _parse_chunk(corpus: str) -> dict[bytes, int]:

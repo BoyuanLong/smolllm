@@ -21,6 +21,12 @@ uv run python -m smolllm.train_tokenizer --vocab_size 8192 --num_shards 1
 # Evaluate tokenizer (roundtrip accuracy and compression)
 uv run python -m smolllm.eval_tokenizer checkpoints/tokenizer.json --dataset data/shard_00000.parquet
 
+# Train model (pretraining) - uses default config
+uv run python -m smolllm.train --num_shards 1
+
+# Default config: depth=6, head_dim=64, block_size=512, batch_size=32,
+# total_batch_size=16384 tokens, eval_every=100, sample_every=100, max_iters=5000
+
 # Run tests
 uv run pytest tests/ -v
 ```
