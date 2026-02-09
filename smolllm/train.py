@@ -783,6 +783,9 @@ def train(config: TrainConfig) -> None:
             # Step the profiler after each training iteration
             if profiler_manager is not None:
                 profiler_manager.step()
+                if profiler_manager.is_complete:
+                    logger.info(f"Profiling complete at iter {iter_num}, stopping early.")
+                    break
 
             # Update running averages
             loss_avg.update(accum_loss)

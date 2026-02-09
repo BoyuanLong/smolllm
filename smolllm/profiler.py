@@ -73,9 +73,12 @@ class ProfilerManager:
         prof.export_chrome_trace(str(self._trace_path))
         logger.info(f"Chrome trace exported to: {self._trace_path}")
 
-        # Export TensorBoard logs directory (for tensorboard --logdir)
+        # Export TensorBoard trace
         tb_dir = self._output_dir / "tensorboard"
         tb_dir.mkdir(exist_ok=True)
+        tb_handler = torch.profiler.tensorboard_trace_handler(str(tb_dir))
+        tb_handler(prof)
+        logger.info(f"TensorBoard trace exported to: {tb_dir}")
 
         # Export stacks only if with_stack was enabled
         if self.config.with_stack:
