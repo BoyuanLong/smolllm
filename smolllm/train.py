@@ -16,6 +16,7 @@ from pathlib import Path
 
 import torch
 
+from smolllm.core_eval import evaluate_core
 from smolllm.dataloader import create_eval_loader, create_train_loader, split_shards
 from smolllm.model import GPT, GPTConfig
 from smolllm.profiler import ProfileConfig, ProfilerManager
@@ -165,6 +166,10 @@ class TrainConfig:
     checkpoint_dir: str = "checkpoints"
     sample_interval: int = 100  # generate samples every N iters
     sample_tokens: int = 100  # tokens to generate for samples
+
+    # CORE evaluation
+    core_interval: int = 0  # evaluate CORE metric every N iters (0 = disabled)
+    core_max_per_task: int = -1  # max examples per CORE task (-1 = all)
 
     # device
     device: str = "auto"
@@ -412,6 +417,8 @@ def train(config: TrainConfig) -> None:
     total_tokens = tokens_per_iter * config.max_iters
     logger.info(f"  Total tokens: {total_tokens:,} ({total_tokens / 1e9:.2f}B)")
     logger.info(f"  Eval every: {config.eval_interval} iters ({config.eval_iters} batches, {config.eval_tokens:,} tokens)")
+    if config.core_interval > 0:
+        logger.info(f"  CORE eval every: {config.core_interval} iters (max {config.core_max_per_task} examples/task)")
     logger.info("-" * 70)
 
     # Optimizer
@@ -674,6 +681,29 @@ def train(config: TrainConfig) -> None:
                     table.add_data(iter_num, "The", sample)
                     wandb.log({"samples": table}, step=iter_num)
 
+            # CORE evaluation
+            if config.core_interval > 0 and iter_num > 0 and iter_num % config.core_interval == 0:
+                logger.info("-" * 70)
+                logger.info(f"CORE evaluation at iter {iter_num}:")
+                core_results = evaluate_core(
+                    model,
+                    tokenizer,
+                    device,
+                    max_seq_len=config.block_size,
+                    max_per_task=config.core_max_per_task,
+                )
+                logger.info(f"  CORE metric: {core_results['core_metric']:.4f}")
+                logger.info("-" * 70)
+
+                # W&B CORE metrics
+                if wandb is not None:
+                    core_metrics = {"core/metric": core_results["core_metric"]}
+                    for task_name, centered_acc in core_results["centered_results"].items():
+                        # Sanitize task name for W&B (replace special chars)
+                        safe_name = task_name.replace(" ", "_").replace("-", "_")
+                        core_metrics[f"core/{safe_name}"] = centered_acc
+                    wandb.log(core_metrics, step=iter_num)
+
     # Print profiler summary if profiling was enabled
     if profiler_manager is not None and profiler_manager.is_complete:
         logger.info("")
@@ -770,6 +800,10 @@ def main():
     parser.add_argument("--sample_interval", type=int, default=100, help="Generate samples every N iterations")
     parser.add_argument("--checkpoint_dir", type=str, default="checkpoints", help="Checkpoint directory")
 
+    # CORE evaluation
+    parser.add_argument("--core_interval", type=int, default=0, help="Evaluate CORE metric every N iterations (0 = disabled)")
+    parser.add_argument("--core_max_per_task", type=int, default=-1, help="Max examples per CORE task (-1 = all)")
+
     # Device
     parser.add_argument("--device", type=str, default="auto", help="Device (auto, cpu, cuda, mps)")
     # Profiling args
@@ -806,6 +840,8 @@ def main():
         eval_tokens=args.eval_tokens,
         sample_interval=args.sample_interval,
         checkpoint_dir=args.checkpoint_dir,
+        core_interval=args.core_interval,
+        core_max_per_task=args.core_max_per_task,
         device=args.device,
         profile=args.profile,
         profile_wait_steps=args.profile_wait_steps,
