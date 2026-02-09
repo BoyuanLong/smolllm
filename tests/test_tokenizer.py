@@ -452,3 +452,99 @@ class TestTokenizerSaveLoad:
 
         assert save_path.exists()
         assert save_path.stat().st_size > 0
+
+    def test_save_includes_token_lengths(self, sample_corpus, tmp_path):
+        """save should include token_lengths in the JSON file."""
+        import json
+
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+        save_path = tmp_path / "tokenizer.json"
+        tokenizer.save(str(save_path))
+
+        with open(save_path) as f:
+            data = json.load(f)
+
+        assert "token_lengths" in data
+        assert len(data["token_lengths"]) == len(tokenizer.vocab)
+
+    def test_load_preserves_token_lengths(self, sample_corpus, tmp_path):
+        """Loaded tokenizer should have correct token_lengths."""
+        t1 = Tokenizer()
+        t1.train(sample_corpus, vocab_size=280)
+        save_path = tmp_path / "tokenizer.json"
+        t1.save(str(save_path))
+
+        t2 = Tokenizer.load(str(save_path))
+
+        assert t2.get_token_lengths() == t1.get_token_lengths()
+
+
+class TestTokenLengths:
+    """Tests for token length functionality."""
+
+    def test_get_token_lengths_base_vocab(self):
+        """Base vocabulary tokens should have length 1."""
+        tokenizer = Tokenizer()
+        tokenizer.train("", vocab_size=256)  # No merges, just base vocab
+        lengths = tokenizer.get_token_lengths()
+
+        assert len(lengths) == 256
+        assert all(length == 1 for length in lengths)
+
+    def test_get_token_lengths_with_merges(self, sample_corpus):
+        """Merged tokens should have length equal to sum of merged tokens."""
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+        lengths = tokenizer.get_token_lengths()
+
+        # Base tokens have length 1
+        for i in range(256):
+            assert lengths[i] == 1
+
+        # Merged tokens have length >= 2
+        for i in range(256, len(lengths)):
+            assert lengths[i] >= 2
+
+    def test_get_token_lengths_caching(self, sample_corpus):
+        """get_token_lengths should return cached result."""
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+
+        lengths1 = tokenizer.get_token_lengths()
+        lengths2 = tokenizer.get_token_lengths()
+
+        # Should return the same object (cached)
+        assert lengths1 is lengths2
+
+    def test_get_token_lengths_tensor(self, sample_corpus):
+        """get_token_lengths_tensor should return a tensor."""
+        import torch
+
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+
+        tensor = tokenizer.get_token_lengths_tensor()
+
+        assert isinstance(tensor, torch.Tensor)
+        assert tensor.shape == (len(tokenizer.vocab),)
+        assert tensor.dtype == torch.float32
+
+    def test_get_token_lengths_tensor_device(self, sample_corpus):
+        """get_token_lengths_tensor should respect device argument."""
+        import torch
+
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+
+        tensor = tokenizer.get_token_lengths_tensor(device="cpu")
+        assert tensor.device == torch.device("cpu")
+
+    def test_token_lengths_match_vocab(self, sample_corpus):
+        """Token lengths should match actual byte lengths in vocab."""
+        tokenizer = Tokenizer()
+        tokenizer.train(sample_corpus, vocab_size=280)
+        lengths = tokenizer.get_token_lengths()
+
+        for token_id, byte_value in tokenizer.vocab.items():
+            assert lengths[token_id] == len(byte_value)

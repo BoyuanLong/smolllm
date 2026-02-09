@@ -101,6 +101,7 @@ class Tokenizer:
         self.merges: dict[tuple[int, int], int] = {}
         self.vocab: dict[int, bytes] = {}
         self._pattern = regex.compile(GPT4_SPLIT_PATTERN)
+        self._token_lengths: list[int] | None = None  # Cached token lengths
 
     def _parse_corpus(self, corpus: str) -> dict[bytes, int]:
         """Parse a single corpus string into word frequencies."""
@@ -310,6 +311,33 @@ class Tokenizer:
         """
         return [self.encode(text) for text in texts]
 
+    def get_token_lengths(self) -> list[int]:
+        """Return the byte length of each token in the vocabulary.
+
+        Returns:
+            List of byte lengths, indexed by token ID.
+        """
+        if self._token_lengths is not None:
+            return self._token_lengths
+
+        # Compute token lengths from vocab
+        self._token_lengths = [len(self.vocab[i]) for i in range(len(self.vocab))]
+        return self._token_lengths
+
+    def get_token_lengths_tensor(self, device: str = "cpu") -> "torch.Tensor":
+        """Return token lengths as a tensor for BPB computation.
+
+        Args:
+            device: Device to place the tensor on.
+
+        Returns:
+            Tensor of shape (vocab_size,) with byte lengths.
+        """
+        import torch
+
+        lengths = self.get_token_lengths()
+        return torch.tensor(lengths, dtype=torch.float32, device=device)
+
     def save(self, path: str) -> None:
         """Save the tokenizer to a JSON file.
 
@@ -318,9 +346,13 @@ class Tokenizer:
         """
         import json
 
+        # Compute token lengths for saving
+        token_lengths = self.get_token_lengths()
+
         data = {
             "merges": [[list(pair), token_id] for pair, token_id in self.merges.items()],
             "vocab_size": len(self.vocab),
+            "token_lengths": token_lengths,
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -350,6 +382,13 @@ class Tokenizer:
             pair = (pair_list[0], pair_list[1])
             tokenizer.merges[pair] = token_id
             tokenizer.vocab[token_id] = tokenizer.vocab[pair[0]] + tokenizer.vocab[pair[1]]
+
+        # Load token lengths if present, otherwise compute from vocab
+        if "token_lengths" in data:
+            tokenizer._token_lengths = data["token_lengths"]
+        else:
+            # Backward compatibility: compute from vocab
+            tokenizer._token_lengths = None  # Will be computed on first access
 
         return tokenizer
 

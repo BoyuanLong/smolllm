@@ -16,6 +16,7 @@ from pathlib import Path
 
 import torch
 
+from smolllm.bpb_eval import compute_bpb
 from smolllm.core_eval import evaluate_core
 from smolllm.dataloader import create_eval_loader, create_train_loader, split_shards
 from smolllm.model import GPT, GPTConfig
@@ -170,6 +171,9 @@ class TrainConfig:
     # CORE evaluation
     core_interval: int = 0  # evaluate CORE metric every N iters (0 = disabled)
     core_max_per_task: int = -1  # max examples per CORE task (-1 = all)
+
+    # BPB evaluation
+    bpb_interval: int = 0  # evaluate BPB every N iters (0 = disabled)
 
     # device
     device: str = "auto"
@@ -419,6 +423,8 @@ def train(config: TrainConfig) -> None:
     logger.info(f"  Eval every: {config.eval_interval} iters ({config.eval_iters} batches, {config.eval_tokens:,} tokens)")
     if config.core_interval > 0:
         logger.info(f"  CORE eval every: {config.core_interval} iters (max {config.core_max_per_task} examples/task)")
+    if config.bpb_interval > 0:
+        logger.info(f"  BPB eval every: {config.bpb_interval} iters")
     logger.info("-" * 70)
 
     # Optimizer
@@ -704,6 +710,28 @@ def train(config: TrainConfig) -> None:
                         core_metrics[f"core/{safe_name}"] = centered_acc
                     wandb.log(core_metrics, step=iter_num)
 
+            # BPB evaluation
+            if config.bpb_interval > 0 and iter_num > 0 and iter_num % config.bpb_interval == 0:
+                logger.info("-" * 70)
+                logger.info(f"BPB evaluation at iter {iter_num}:")
+                bpb_results = compute_bpb(
+                    model,
+                    eval_loader,
+                    tokenizer,
+                    device,
+                    max_batches=config.eval_iters,
+                )
+                logger.info(f"  BPB: {bpb_results['bpb']:.4f}")
+                logger.info(f"  Avg token length: {bpb_results['avg_token_length']:.2f} bytes")
+                logger.info("-" * 70)
+
+                # W&B BPB metrics
+                if wandb is not None:
+                    wandb.log({
+                        "eval/bpb": bpb_results["bpb"],
+                        "eval/avg_token_length": bpb_results["avg_token_length"],
+                    }, step=iter_num)
+
     # Print profiler summary if profiling was enabled
     if profiler_manager is not None and profiler_manager.is_complete:
         logger.info("")
@@ -804,6 +832,9 @@ def main():
     parser.add_argument("--core_interval", type=int, default=0, help="Evaluate CORE metric every N iterations (0 = disabled)")
     parser.add_argument("--core_max_per_task", type=int, default=-1, help="Max examples per CORE task (-1 = all)")
 
+    # BPB evaluation
+    parser.add_argument("--bpb_interval", type=int, default=0, help="Evaluate BPB every N iterations (0 = disabled)")
+
     # Device
     parser.add_argument("--device", type=str, default="auto", help="Device (auto, cpu, cuda, mps)")
     # Profiling args
@@ -842,6 +873,7 @@ def main():
         checkpoint_dir=args.checkpoint_dir,
         core_interval=args.core_interval,
         core_max_per_task=args.core_max_per_task,
+        bpb_interval=args.bpb_interval,
         device=args.device,
         profile=args.profile,
         profile_wait_steps=args.profile_wait_steps,
