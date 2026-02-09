@@ -22,8 +22,6 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import DataLoader, IterableDataset
 
-from torch.profiler import record_function
-
 from smolllm.model import GPT, GPTConfig
 from smolllm.profiler import ProfileConfig, ProfilerManager
 from smolllm.tokenizer import Tokenizer
@@ -182,7 +180,6 @@ class TrainConfig:
     profile_warmup_steps: int = 3
     profile_active_steps: int = 5
     profile_output_dir: str = "profile_logs"
-    verbose_timing: bool = False  # Show detailed timing breakdown per iteration
 
     @property
     def tokens_per_batch(self) -> int:
@@ -629,6 +626,11 @@ def train(config: TrainConfig) -> None:
     )
     model = GPT(model_config).to(device)
 
+    # Compile model
+    torch.set_float32_matmul_precision("high")
+    logger.info("Compiling model with torch.compile...")
+    model = torch.compile(model)
+
     # Log model info
     logger.info("-" * 70)
     logger.info("Model configuration:")
@@ -734,23 +736,20 @@ def train(config: TrainConfig) -> None:
 
                 for micro_step in range(grad_accum_steps):
                     # Data loading
-                    with record_function("data_loading"):
-                        with latency.timer() as t:
-                            x, y = batch_iterator.get_batch()
-                        data_time += t.elapsed
+                    with latency.timer() as t:
+                        x, y = batch_iterator.get_batch()
+                    data_time += t.elapsed
 
                     # Forward pass
-                    with record_function("forward"):
-                        with latency.timer() as t:
-                            _, loss = model(x, y)
-                        forward_time += t.elapsed
+                    with latency.timer() as t:
+                        _, loss = model(x, y)
+                    forward_time += t.elapsed
 
                     # Backward pass
-                    with record_function("backward"):
-                        with latency.timer() as t:
-                            scaled_loss = loss / grad_accum_steps
-                            scaled_loss.backward()
-                        backward_time += t.elapsed
+                    with latency.timer() as t:
+                        scaled_loss = loss / grad_accum_steps
+                        scaled_loss.backward()
+                    backward_time += t.elapsed
 
                     # Loss sync (forces GPU sync)
                     with latency.timer() as t:
@@ -767,16 +766,14 @@ def train(config: TrainConfig) -> None:
                 accum_loss = accum_loss / grad_accum_steps
 
                 # Gradient clipping
-                with record_function("clip_grad"):
-                    with latency.timer() as t:
-                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    latency.update("clip_grad", t.elapsed)
+                with latency.timer() as t:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                latency.update("clip_grad", t.elapsed)
 
                 # Optimizer step
-                with record_function("optimizer_step"):
-                    with latency.timer() as t:
-                        optimizer.step()
-                    latency.update("optimizer", t.elapsed)
+                with latency.timer() as t:
+                    optimizer.step()
+                latency.update("optimizer", t.elapsed)
 
             latency.update("total", total_timer.elapsed)
 
@@ -819,36 +816,35 @@ def train(config: TrainConfig) -> None:
                 )
                 logger.info(msg)
 
-                # Log detailed timing breakdown (only with --verbose_timing)
-                if config.verbose_timing:
-                    timing = latency.get_summary()
-                    total_ms = timing["total"]
-                    accounted = timing['data'] + timing['forward'] + timing['backward'] + timing['loss_item'] + timing['clip_grad'] + timing['optimizer']
-                    other_ms = total_ms - accounted
-                    logger.info(
-                        f"  time: data {timing['data']:.1f} | fwd {timing['forward']:.1f} | "
-                        f"bwd {timing['backward']:.1f} | loss_sync {timing['loss_item']:.1f} | "
-                        f"clip {timing['clip_grad']:.1f} | opt {timing['optimizer']:.1f} | "
-                        f"other {other_ms:.1f} | total {total_ms:.1f}ms"
-                    )
+                # Log detailed timing breakdown
+                timing = latency.get_summary()
+                total_ms = timing["total"]
+                accounted = timing['data'] + timing['forward'] + timing['backward'] + timing['loss_item'] + timing['clip_grad'] + timing['optimizer']
+                other_ms = total_ms - accounted
+                logger.info(
+                    f"  time: data {timing['data']:.1f} | fwd {timing['forward']:.1f} | "
+                    f"bwd {timing['backward']:.1f} | loss_sync {timing['loss_item']:.1f} | "
+                    f"clip {timing['clip_grad']:.1f} | opt {timing['optimizer']:.1f} | "
+                    f"other {other_ms:.1f} | total {total_ms:.1f}ms"
+                )
 
-                    # Log detailed data loading breakdown
-                    logger.info(f"  data: {batch_iterator.get_timing_summary()}")
+                # Log detailed data loading breakdown
+                logger.info(f"  data: {batch_iterator.get_timing_summary()}")
 
-                    # Log dataset-level timing every 100 iters
-                    if iter_num > 0 and iter_num % 100 == 0:
-                        logger.info(f"  dataset (cumulative): {dataset.get_timing_summary()}")
+                # Log dataset-level timing every 100 iters
+                if iter_num > 0 and iter_num % 100 == 0:
+                    logger.info(f"  dataset (cumulative): {dataset.get_timing_summary()}")
 
-                    # Log GPU utilization
-                    gpu_info = get_gpu_utilization()
-                    if gpu_info:
-                        gpu_util, mem_used, mem_total, mem_util = gpu_info
-                        if gpu_util is not None:
-                            logger.info(
-                                f"  gpu: util {gpu_util:.0f}% | mem {mem_used:.1f}/{mem_total:.1f}GB ({mem_util:.0f}%)"
-                            )
-                        else:
-                            logger.info(f"  gpu: mem {mem_used:.1f}/{mem_total:.1f}GB")
+                # Log GPU utilization
+                gpu_info = get_gpu_utilization()
+                if gpu_info:
+                    gpu_util, mem_used, mem_total, mem_util = gpu_info
+                    if gpu_util is not None:
+                        logger.info(
+                            f"  gpu: util {gpu_util:.0f}% | mem {mem_used:.1f}/{mem_total:.1f}GB ({mem_util:.0f}%)"
+                        )
+                    else:
+                        logger.info(f"  gpu: mem {mem_used:.1f}/{mem_total:.1f}GB")
 
             # Evaluation and checkpointing
             if iter_num > 0 and iter_num % config.eval_interval == 0:
@@ -975,14 +971,12 @@ def main():
 
     # Device
     parser.add_argument("--device", type=str, default="auto", help="Device (auto, cpu, cuda, mps)")
-
     # Profiling args
     parser.add_argument("--profile", action="store_true", help="Enable PyTorch profiler")
     parser.add_argument("--profile_wait_steps", type=int, default=5, help="Steps to wait before profiling starts")
     parser.add_argument("--profile_warmup_steps", type=int, default=3, help="Warmup steps for profiler")
     parser.add_argument("--profile_active_steps", type=int, default=5, help="Steps to actively profile")
     parser.add_argument("--profile_output_dir", type=str, default="profile_logs", help="Directory for profiler output")
-    parser.add_argument("--verbose_timing", action="store_true", help="Show detailed timing breakdown per iteration")
 
     args = parser.parse_args()
 
@@ -1012,7 +1006,6 @@ def main():
         profile_warmup_steps=args.profile_warmup_steps,
         profile_active_steps=args.profile_active_steps,
         profile_output_dir=args.profile_output_dir,
-        verbose_timing=args.verbose_timing,
     )
 
     train(config)

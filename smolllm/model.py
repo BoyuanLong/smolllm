@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.profiler import record_function
+
 
 
 @dataclass
@@ -167,31 +167,25 @@ class GPT(nn.Module):
         assert T <= self.config.block_size, f"Sequence length {T} exceeds block size {self.config.block_size}"
 
         # Embeddings
-        with record_function("embedding"):
-            pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
-            tok_emb = self.transformer.wte(idx)
-            pos_emb = self.transformer.wpe(pos)
-            x = self.transformer.drop(tok_emb + pos_emb)
+        pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
+        tok_emb = self.transformer.wte(idx)
+        pos_emb = self.transformer.wpe(pos)
+        x = self.transformer.drop(tok_emb + pos_emb)
 
         # Transformer blocks
-        for i, block in enumerate(self.transformer.h):
-            with record_function(f"block_{i}"):
-                x = block(x)
+        for block in self.transformer.h:
+            x = block(x)
 
         # Final layer norm
-        with record_function("ln_f"):
-            x = self.transformer.ln_f(x)
+        x = self.transformer.ln_f(x)
 
         # LM head and loss
         if targets is not None:
-            with record_function("lm_head"):
-                logits = self.lm_head(x)
-            with record_function("loss"):
-                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
+            logits = self.lm_head(x)
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
         else:
             # inference: only compute logits for last position
-            with record_function("lm_head"):
-                logits = self.lm_head(x[:, [-1], :])
+            logits = self.lm_head(x[:, [-1], :])
             loss = None
 
         return logits, loss

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -66,24 +65,22 @@ class ProfilerManager:
 
     def _trace_handler(self, prof: "ProfileType") -> None:
         """Handle trace export when profiling cycle completes."""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self._trace_path = self._output_dir / f"trace_{timestamp}.json"
-
-        # Export Chrome trace
-        prof.export_chrome_trace(str(self._trace_path))
-        logger.info(f"Chrome trace exported to: {self._trace_path}")
-
-        # Export TensorBoard trace
+        # Export TensorBoard trace (also produces a Chrome-compatible trace)
         tb_dir = self._output_dir / "tensorboard"
         tb_dir.mkdir(exist_ok=True)
         tb_handler = torch.profiler.tensorboard_trace_handler(str(tb_dir))
         tb_handler(prof)
         logger.info(f"TensorBoard trace exported to: {tb_dir}")
 
+        # Record path to the trace file written by the TB handler
+        traces = sorted(tb_dir.glob("*.json"))
+        self._trace_path = traces[-1] if traces else tb_dir
+
         # Export stacks only if with_stack was enabled
         if self.config.with_stack:
             metric = "self_cuda_time_total" if self.device.type == "cuda" else "self_cpu_time_total"
-            prof.export_stacks(str(tb_dir / f"stacks_{timestamp}.txt"), metric)
+            stacks_path = tb_dir / f"stacks_{self._step_count}.txt"
+            prof.export_stacks(str(stacks_path), metric)
 
         self._profiling_complete = True
 
@@ -140,34 +137,11 @@ class ProfilerManager:
         lines.append("GPU PROFILER SUMMARY")
         lines.append("=" * 80)
 
-        # Get key averages
+        # Get key averages table
         key_averages = self._profiler.key_averages()
-
-        # Sort by CUDA time if available, else CPU time
-        if self.device.type == "cuda":
-            sorted_events = sorted(key_averages, key=lambda e: e.cuda_time_total, reverse=True)
-            lines.append("\nTop operations by CUDA time:")
-            lines.append(f"{'Name':<50} {'Self CUDA':>12} {'CUDA total':>12} {'Calls':>8}")
-            lines.append("-" * 82)
-
-            for event in sorted_events[:15]:
-                name = event.key[:50]
-                self_cuda = f"{event.self_cuda_time_total / 1000:.2f}ms"
-                cuda_total = f"{event.cuda_time_total / 1000:.2f}ms"
-                calls = str(event.count)
-                lines.append(f"{name:<50} {self_cuda:>12} {cuda_total:>12} {calls:>8}")
-        else:
-            sorted_events = sorted(key_averages, key=lambda e: e.cpu_time_total, reverse=True)
-            lines.append("\nTop operations by CPU time:")
-            lines.append(f"{'Name':<50} {'Self CPU':>12} {'CPU total':>12} {'Calls':>8}")
-            lines.append("-" * 82)
-
-            for event in sorted_events[:15]:
-                name = event.key[:50]
-                self_cpu = f"{event.self_cpu_time_total / 1000:.2f}ms"
-                cpu_total = f"{event.cpu_time_total / 1000:.2f}ms"
-                calls = str(event.count)
-                lines.append(f"{name:<50} {self_cpu:>12} {cpu_total:>12} {calls:>8}")
+        sort_by = "cuda_time" if self.device.type == "cuda" else "cpu_time"
+        lines.append(f"\nTop operations by {sort_by}:")
+        lines.append(key_averages.table(sort_by=sort_by, row_limit=15))
 
         # Memory info
         lines.append("")
@@ -176,12 +150,13 @@ class ProfilerManager:
             lines.append(mem_info)
 
         # Trace file location
+        tb_dir = self._output_dir / "tensorboard"
         lines.append("")
-        lines.append(f"Chrome trace: {self._trace_path}")
-        lines.append("  Open chrome://tracing and load the trace file to visualize")
+        lines.append(f"Trace file: {self._trace_path}")
+        lines.append("  Also viewable in chrome://tracing")
         lines.append("")
-        lines.append(f"TensorBoard logs: {self._output_dir / 'tensorboard'}")
-        lines.append("  Run: tensorboard --logdir profile_logs/tensorboard")
+        lines.append(f"TensorBoard logs: {tb_dir}")
+        lines.append(f"  Run: tensorboard --logdir {tb_dir}")
         lines.append("=" * 80)
 
         return "\n".join(lines)
@@ -199,48 +174,3 @@ def get_memory_snapshot(device: torch.device) -> str | None:
         allocated = torch.mps.current_allocated_memory() / 1024**3
         return f"Memory: allocated {allocated:.2f}GB (MPS)"
     return None
-
-
-def format_profiler_summary(prof: "ProfileType", device: torch.device) -> str:
-    """Generate actionable summary tables from profiler results.
-
-    This is a standalone function for use outside ProfilerManager.
-    """
-    lines = []
-    lines.append("=" * 80)
-    lines.append("PROFILER SUMMARY")
-    lines.append("=" * 80)
-
-    key_averages = prof.key_averages()
-
-    if device.type == "cuda":
-        # CUDA-specific summary
-        lines.append("\nTop 10 CUDA operations by total time:")
-        lines.append(
-            key_averages.table(
-                sort_by="cuda_time_total",
-                row_limit=10,
-            )
-        )
-
-        # Memory operations
-        lines.append("\nTop 5 memory-intensive operations:")
-        mem_sorted = sorted(
-            [e for e in key_averages if e.cuda_memory_usage > 0],
-            key=lambda x: x.cuda_memory_usage,
-            reverse=True,
-        )[:5]
-        for event in mem_sorted:
-            mem_mb = event.cuda_memory_usage / 1024**2
-            lines.append(f"  {event.key}: {mem_mb:.1f}MB")
-    else:
-        # CPU summary
-        lines.append("\nTop 10 CPU operations by total time:")
-        lines.append(
-            key_averages.table(
-                sort_by="cpu_time_total",
-                row_limit=10,
-            )
-        )
-
-    return "\n".join(lines)
