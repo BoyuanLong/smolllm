@@ -6,22 +6,17 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import sys
 import time
 from collections import deque
-from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-import random
-
-import pyarrow.parquet as pq
 import torch
-from torch.utils.data import DataLoader, IterableDataset
 
+from smolllm.dataloader import create_eval_loader, create_train_loader, split_shards
 from smolllm.model import GPT, GPTConfig
 from smolllm.profiler import ProfileConfig, ProfilerManager
 from smolllm.tokenizer import Tokenizer
@@ -212,260 +207,6 @@ class TrainConfig:
         )
 
 
-class StreamingTextDataset(IterableDataset):
-    """Streaming dataset that tokenizes and chunks text into fixed-size blocks.
-
-    Streams data from parquet files without loading everything into memory.
-    Supports document-level shuffling within a buffer.
-    """
-
-    def __init__(
-        self,
-        data_dir: str,
-        tokenizer: Tokenizer,
-        block_size: int,
-        batch_size: int,
-        num_shards: int | None = None,
-        shuffle: bool = True,
-        shuffle_buffer_size: int = 10000,
-        seed: int | None = None,
-    ):
-        self.tokenizer = tokenizer
-        self.block_size = block_size
-        self.batch_size = batch_size
-        self.shuffle = shuffle
-        self.shuffle_buffer_size = shuffle_buffer_size
-        self.seed = seed
-
-        # Find parquet files
-        data_path = Path(data_dir)
-        self.parquet_files = sorted(data_path.glob("*.parquet"))
-
-        if not self.parquet_files:
-            raise ValueError(f"No parquet files found in {data_dir}")
-
-        if num_shards is not None:
-            self.parquet_files = self.parquet_files[:num_shards]
-
-        # Timing stats (accumulated totals for summary)
-        self.timing = {
-            "parquet_read": 0.0,
-            "tokenize": 0.0,
-            "tensor_create": 0.0,
-            "n_docs": 0,
-            "n_samples": 0,
-        }
-        # Per-batch timing (reset after each read)
-        self._batch_timing = {
-            "parquet_read": 0.0,
-            "tokenize": 0.0,
-            "tensor_create": 0.0,
-        }
-
-    def _document_iterator(self) -> Iterator[str]:
-        """Iterate over documents from parquet files."""
-        files = list(self.parquet_files)
-        if self.shuffle:
-            random.shuffle(files)
-
-        for pf in files:
-            # Read in batches to avoid loading entire file
-            parquet_file = pq.ParquetFile(pf)
-            for batch in parquet_file.iter_batches(batch_size=1000, columns=["text"]):
-                t0 = time.perf_counter()
-                texts = batch["text"].to_pylist()
-                elapsed = time.perf_counter() - t0
-                self.timing["parquet_read"] += elapsed
-                self._batch_timing["parquet_read"] += elapsed
-
-                if self.shuffle:
-                    random.shuffle(texts)
-                for text in texts:
-                    if text:
-                        self.timing["n_docs"] += 1
-                        yield text
-
-    def _shuffled_document_iterator(self) -> Iterator[str]:
-        """Iterate over documents with shuffle buffer."""
-        buffer: list[str] = []
-        doc_iter = self._document_iterator()
-
-        # Fill initial buffer
-        for doc in doc_iter:
-            buffer.append(doc)
-            if len(buffer) >= self.shuffle_buffer_size:
-                break
-
-        # Yield from buffer while refilling
-        while buffer:
-            # Pick random document from buffer
-            idx = random.randint(0, len(buffer) - 1)
-            yield buffer[idx]
-
-            # Try to refill
-            try:
-                buffer[idx] = next(doc_iter)
-            except StopIteration:
-                # No more documents, remove this slot
-                buffer.pop(idx)
-
-    def _token_iterator(self) -> Iterator[int]:
-        """Iterate over tokens from documents."""
-        if self.shuffle:
-            doc_iter = self._shuffled_document_iterator()
-        else:
-            doc_iter = self._document_iterator()
-
-        for doc in doc_iter:
-            t0 = time.perf_counter()
-            tokens = self.tokenizer.encode(doc)
-            elapsed = time.perf_counter() - t0
-            self.timing["tokenize"] += elapsed
-            self._batch_timing["tokenize"] += elapsed
-            yield from tokens
-
-    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-        """Yield (input, target) pairs of shape (block_size,)."""
-        # Set seed for reproducibility if provided
-        if self.seed is not None:
-            random.seed(self.seed)
-
-        # Buffer to accumulate tokens
-        token_buffer: list[int] = []
-
-        for token in self._token_iterator():
-            token_buffer.append(token)
-
-            # When we have enough tokens for a block + 1 (for target shift)
-            while len(token_buffer) >= self.block_size + 1:
-                t0 = time.perf_counter()
-                x = torch.tensor(token_buffer[: self.block_size], dtype=torch.long)
-                y = torch.tensor(token_buffer[1 : self.block_size + 1], dtype=torch.long)
-                elapsed = time.perf_counter() - t0
-                self.timing["tensor_create"] += elapsed
-                self._batch_timing["tensor_create"] += elapsed
-                self.timing["n_samples"] += 1
-                yield x, y
-
-                # Slide by block_size (non-overlapping blocks for efficiency)
-                token_buffer = token_buffer[self.block_size :]
-
-    def get_batch_timing(self) -> dict[str, float]:
-        """Get timing for current batch and reset."""
-        timing = {k: v * 1000 for k, v in self._batch_timing.items()}  # to ms
-        self._batch_timing = {"parquet_read": 0.0, "tokenize": 0.0, "tensor_create": 0.0}
-        return timing
-
-    def get_timing_summary(self) -> str:
-        """Get cumulative timing summary."""
-        return (
-            f"parquet {self.timing['parquet_read']*1000:.1f}ms | "
-            f"tokenize {self.timing['tokenize']*1000:.1f}ms | "
-            f"tensor {self.timing['tensor_create']*1000:.1f}ms | "
-            f"docs {self.timing['n_docs']} | samples {self.timing['n_samples']}"
-        )
-
-
-class BatchIterator:
-    """Wraps a streaming dataset to yield batches."""
-
-    def __init__(
-        self,
-        dataset: StreamingTextDataset,
-        batch_size: int,
-        device: torch.device,
-    ):
-        self.dataset = dataset
-        self.batch_size = batch_size
-        self.device = device
-        self._iterator: Iterator[tuple[torch.Tensor, torch.Tensor]] | None = None
-
-        # Detailed timing for data loading
-        self.timing = {
-            "iter_next": RunningAverage(100),  # Time to get next sample from iterator
-            "stack": RunningAverage(100),       # Time to stack tensors
-            "to_device": RunningAverage(100),   # Time to move to device
-            # Breakdown of iter_next
-            "parquet": RunningAverage(100),
-            "tokenize": RunningAverage(100),
-            "tensor_create": RunningAverage(100),
-        }
-
-    def _get_iterator(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-        """Get or create the dataset iterator."""
-        if self._iterator is None:
-            self._iterator = iter(self.dataset)
-        return self._iterator
-
-    def reset(self) -> None:
-        """Reset the iterator to start from the beginning."""
-        self._iterator = None
-
-    def get_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Get a batch of (input, target) tensors."""
-        iterator = self._get_iterator()
-
-        xs: list[torch.Tensor] = []
-        ys: list[torch.Tensor] = []
-
-        # Time getting samples from iterator (includes tokenization)
-        t0 = time.perf_counter()
-        try:
-            for _ in range(self.batch_size):
-                x, y = next(iterator)
-                xs.append(x)
-                ys.append(y)
-        except StopIteration:
-            # Reset and continue if we run out of data
-            self.reset()
-            iterator = self._get_iterator()
-            while len(xs) < self.batch_size:
-                x, y = next(iterator)
-                xs.append(x)
-                ys.append(y)
-        self.timing["iter_next"].update((time.perf_counter() - t0) * 1000)
-
-        # Get breakdown from dataset
-        batch_timing = self.dataset.get_batch_timing()
-        self.timing["parquet"].update(batch_timing["parquet_read"])
-        self.timing["tokenize"].update(batch_timing["tokenize"])
-        self.timing["tensor_create"].update(batch_timing["tensor_create"])
-
-        # Time stacking tensors
-        t0 = time.perf_counter()
-        x_batch = torch.stack(xs)
-        y_batch = torch.stack(ys)
-        self.timing["stack"].update((time.perf_counter() - t0) * 1000)
-
-        # Time moving to device
-        t0 = time.perf_counter()
-        x_batch = x_batch.to(self.device)
-        y_batch = y_batch.to(self.device)
-        if self.device.type == "cuda":
-            torch.cuda.synchronize()
-        self.timing["to_device"].update((time.perf_counter() - t0) * 1000)
-
-        return x_batch, y_batch
-
-    def get_timing_summary(self) -> str:
-        """Get formatted timing summary."""
-        iter_ms = self.timing["iter_next"].average()
-        stack_ms = self.timing["stack"].average()
-        device_ms = self.timing["to_device"].average()
-        total_ms = iter_ms + stack_ms + device_ms
-
-        # Breakdown of iter_next
-        parquet_ms = self.timing["parquet"].average()
-        tokenize_ms = self.timing["tokenize"].average()
-        tensor_ms = self.timing["tensor_create"].average()
-
-        return (
-            f"get_batch {total_ms:.1f}ms = "
-            f"[parquet {parquet_ms:.1f} + tokenize {tokenize_ms:.1f} + tensor {tensor_ms:.1f}] + "
-            f"stack {stack_ms:.1f} + to_device {device_ms:.1f}"
-        )
-
-
 def get_lr(it: int, config: TrainConfig) -> float:
     """Learning rate schedule with warmup and cosine decay."""
     lr_decay_iters = config.lr_decay_iters or config.max_iters
@@ -487,19 +228,23 @@ def get_lr(it: int, config: TrainConfig) -> float:
 @torch.no_grad()
 def estimate_loss(
     model: GPT,
-    batch_iterator: BatchIterator,
+    eval_loader,
     config: TrainConfig,
 ) -> float:
-    """Estimate loss over eval_iters batches."""
+    """Estimate loss over eval_iters batches using the eval loader."""
     model.eval()
     losses = []
 
-    for _ in range(config.eval_iters):
-        x, y = batch_iterator.get_batch()
+    eval_loader.reset()
+    for i, (x, y) in enumerate(eval_loader):
+        if i >= config.eval_iters:
+            break
         _, loss = model(x, y)
         losses.append(loss.item())
 
     model.train()
+    if not losses:
+        return float("inf")
     return sum(losses) / len(losses)
 
 
@@ -609,16 +354,11 @@ def train(config: TrainConfig) -> None:
     vocab_size = len(tokenizer.vocab)
     logger.info(f"Vocab size: {vocab_size:,}")
 
-    # Create streaming dataset
-    dataset = StreamingTextDataset(
-        config.data_dir,
-        tokenizer,
-        config.block_size,
-        config.batch_size,
-        config.num_shards,
-        shuffle=False,
-    )
-    logger.info(f"Streaming from {len(dataset.parquet_files)} shard(s)")
+    # Create data loaders with train/eval split
+    train_files, eval_files = split_shards(config.data_dir, config.num_shards)
+    train_loader = create_train_loader(config, tokenizer, device, train_files)
+    eval_loader = create_eval_loader(config, tokenizer, device, eval_files)
+    logger.info(f"Train shards: {len(train_files)}, Eval shards: {len(eval_files)}")
 
     # Create model
     model_config = GPTConfig(
@@ -698,9 +438,6 @@ def train(config: TrainConfig) -> None:
     with open(checkpoint_dir / "model_config.json", "w") as f:
         json.dump(asdict(model_config), f, indent=2)
 
-    # Create batch iterator
-    batch_iterator = BatchIterator(dataset, config.batch_size, device)
-
     # Setup profiler if enabled
     profile_config = config.get_profile_config()
     profiler_manager: ProfilerManager | None = None
@@ -757,7 +494,7 @@ def train(config: TrainConfig) -> None:
                 for micro_step in range(grad_accum_steps):
                     # Data loading
                     with latency.timer() as t:
-                        x, y = batch_iterator.get_batch()
+                        x, y = train_loader.get_batch()
                     data_time += t.elapsed
 
                     # Forward pass
@@ -849,11 +586,7 @@ def train(config: TrainConfig) -> None:
                 )
 
                 # Log detailed data loading breakdown
-                logger.info(f"  data: {batch_iterator.get_timing_summary()}")
-
-                # Log dataset-level timing every 100 iters
-                if iter_num > 0 and iter_num % 100 == 0:
-                    logger.info(f"  dataset (cumulative): {dataset.get_timing_summary()}")
+                logger.info(f"  data: {train_loader.get_timing_summary()}")
 
                 # Log GPU utilization
                 gpu_info = get_gpu_utilization()
@@ -889,7 +622,7 @@ def train(config: TrainConfig) -> None:
 
             # Evaluation and checkpointing
             if iter_num > 0 and iter_num % config.eval_interval == 0:
-                eval_loss = estimate_loss(model, batch_iterator, config)
+                eval_loss = estimate_loss(model, eval_loader, config)
 
                 # Log evaluation
                 logger.info("-" * 70)
@@ -952,6 +685,9 @@ def train(config: TrainConfig) -> None:
             artifact.add_file(str(profiler_manager.trace_path))
             wandb.log_artifact(artifact)
             logger.info(f"Profiler trace uploaded to W&B as artifact")
+
+    # Stop prefetch thread
+    train_loader.stop()
 
     # Training complete
     train_end = time.time()
