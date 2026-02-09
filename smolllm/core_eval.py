@@ -176,7 +176,9 @@ def forward_model(model: GPT, input_ids: torch.Tensor) -> tuple[torch.Tensor, to
     The last column of losses is set to nan because we don't have autoregressive targets there.
     """
     batch_size, seq_len = input_ids.size()
-    outputs, _ = model(input_ids)  # GPT returns (logits, loss)
+    # Pass input_ids as targets to get logits for all positions
+    # (without targets, model only returns last-position logits for inference)
+    outputs, _ = model(input_ids, input_ids)  # GPT returns (logits, loss)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
     target_ids = torch.roll(input_ids, shifts=-1, dims=1)
     # Calculate cross entropy at all positions
