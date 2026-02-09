@@ -174,6 +174,11 @@ class TrainConfig:
     # device
     device: str = "auto"
 
+    # wandb
+    wandb_project: str = "smolllm"
+    wandb_run_name: str | None = None
+    no_wandb: bool = False
+
     # profiling
     profile: bool = False
     profile_wait_steps: int = 5
@@ -639,6 +644,21 @@ def train(config: TrainConfig) -> None:
     logger.info(f"  Parameters: {model.get_num_params():,} ({model.get_num_params() / 1e6:.2f}M)")
     logger.info("-" * 70)
 
+    # Initialize W&B
+    use_wandb = not config.no_wandb
+    if use_wandb:
+        import wandb
+
+        wandb.init(
+            project=config.wandb_project,
+            name=config.wandb_run_name,
+            config=asdict(config),
+        )
+        wandb.summary["parameters"] = model.get_num_params()
+        logger.info(f"W&B run: {wandb.run.url}")
+    else:
+        wandb = None
+
     # Log training config
     grad_accum_steps = config.gradient_accumulation_steps
     tokens_per_iter = config.tokens_per_batch * grad_accum_steps
@@ -846,6 +866,27 @@ def train(config: TrainConfig) -> None:
                     else:
                         logger.info(f"  gpu: mem {mem_used:.1f}/{mem_total:.1f}GB")
 
+                # W&B training metrics
+                if wandb is not None:
+                    wb_metrics = {
+                        "train/loss": accum_loss,
+                        "train/loss_avg": loss_avg.average(),
+                        "train/lr": lr,
+                        "train/grad_norm": grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm,
+                        "train/tokens_per_sec": tokens_per_sec,
+                        "train/tokens_per_sec_avg": tokens_per_sec_avg.average(),
+                        "perf/data_ms": timing["data"],
+                        "perf/forward_ms": timing["forward"],
+                        "perf/backward_ms": timing["backward"],
+                        "perf/total_ms": total_ms,
+                    }
+                    if gpu_info:
+                        gpu_util, mem_used, mem_total, mem_util = gpu_info
+                        if gpu_util is not None:
+                            wb_metrics["gpu/utilization"] = gpu_util
+                        wb_metrics["gpu/memory_used_gb"] = mem_used
+                    wandb.log(wb_metrics, step=iter_num)
+
             # Evaluation and checkpointing
             if iter_num > 0 and iter_num % config.eval_interval == 0:
                 eval_loss = estimate_loss(model, batch_iterator, config)
@@ -877,6 +918,13 @@ def train(config: TrainConfig) -> None:
                     logger.info(f"  Best loss so far: {best_loss:.4f}")
                 logger.info("-" * 70)
 
+                # W&B eval metrics
+                if wandb is not None:
+                    wandb.log({
+                        "eval/loss": eval_loss,
+                        "eval/best_loss": best_loss,
+                    }, step=iter_num)
+
             # Generate sample
             if iter_num > 0 and iter_num % config.sample_interval == 0:
                 logger.info("")
@@ -887,10 +935,23 @@ def train(config: TrainConfig) -> None:
                 logger.info(f"  >>> {sample_display}...")
                 logger.info("")
 
+                # W&B sample table
+                if wandb is not None:
+                    table = wandb.Table(columns=["iter", "prompt", "generated"])
+                    table.add_data(iter_num, "The", sample)
+                    wandb.log({"samples": table}, step=iter_num)
+
     # Print profiler summary if profiling was enabled
     if profiler_manager is not None and profiler_manager.is_complete:
         logger.info("")
         logger.info(profiler_manager.get_summary())
+
+        # Upload profiler trace to W&B
+        if wandb is not None and profiler_manager.trace_path is not None:
+            artifact = wandb.Artifact("profiler-trace", type="profile")
+            artifact.add_file(str(profiler_manager.trace_path))
+            wandb.log_artifact(artifact)
+            logger.info(f"Profiler trace uploaded to W&B as artifact")
 
     # Training complete
     train_end = time.time()
@@ -932,6 +993,10 @@ def train(config: TrainConfig) -> None:
     logger.info(f"    - final_model.pt")
     logger.info(f"    - train.log")
     logger.info("=" * 70)
+
+    # Finish W&B run
+    if wandb is not None:
+        wandb.finish()
 
 
 def main():
@@ -978,6 +1043,11 @@ def main():
     parser.add_argument("--profile_active_steps", type=int, default=5, help="Steps to actively profile")
     parser.add_argument("--profile_output_dir", type=str, default="profile_logs", help="Directory for profiler output")
 
+    # W&B args
+    parser.add_argument("--wandb_project", type=str, default="smolllm", help="W&B project name")
+    parser.add_argument("--wandb_run_name", type=str, default=None, help="W&B run name (auto-generated if not set)")
+    parser.add_argument("--no_wandb", action="store_true", help="Disable W&B logging")
+
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -1006,6 +1076,9 @@ def main():
         profile_warmup_steps=args.profile_warmup_steps,
         profile_active_steps=args.profile_active_steps,
         profile_output_dir=args.profile_output_dir,
+        wandb_project=args.wandb_project,
+        wandb_run_name=args.wandb_run_name,
+        no_wandb=args.no_wandb,
     )
 
     train(config)
