@@ -3,33 +3,12 @@
 from __future__ import annotations
 
 import math
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-
-@dataclass
-class ForwardTiming:
-    """Timing breakdown for forward pass (in milliseconds)."""
-    embedding: float = 0.0
-    blocks: list[float] = field(default_factory=list)
-    ln_f: float = 0.0
-    lm_head: float = 0.0
-    loss: float = 0.0
-    total: float = 0.0
-
-    def __str__(self) -> str:
-        blocks_str = ", ".join(f"{t:.2f}" for t in self.blocks[:3])
-        if len(self.blocks) > 3:
-            blocks_str += f", ... ({len(self.blocks)} total, avg {sum(self.blocks)/len(self.blocks):.2f})"
-        return (
-            f"emb {self.embedding:.2f} | blocks [{blocks_str}] | "
-            f"ln_f {self.ln_f:.2f} | lm_head {self.lm_head:.2f} | loss {self.loss:.2f} | "
-            f"total {self.total:.2f}ms"
-        )
+from torch.profiler import record_function
 
 
 @dataclass
@@ -133,8 +112,6 @@ class GPT(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         self.config = config
-        self.timing_enabled = False
-        self.last_timing: ForwardTiming | None = None
 
         self.transformer = nn.ModuleDict(
             dict(
@@ -174,13 +151,6 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def _sync_device(self, device: torch.device) -> None:
-        """Synchronize device for accurate timing."""
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        elif device.type == "mps":
-            torch.mps.synchronize()
-
     def forward(
         self, idx: torch.Tensor, targets: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -193,76 +163,36 @@ class GPT(nn.Module):
         Returns:
             Tuple of (logits, loss) where loss is None if targets not provided
         """
-        device = idx.device
         B, T = idx.size()
         assert T <= self.config.block_size, f"Sequence length {T} exceeds block size {self.config.block_size}"
 
-        timing = ForwardTiming() if self.timing_enabled else None
-
-        if timing:
-            self._sync_device(device)
-            t0 = time.perf_counter()
-
         # Embeddings
-        pos = torch.arange(0, T, dtype=torch.long, device=device)
-        tok_emb = self.transformer.wte(idx)
-        pos_emb = self.transformer.wpe(pos)
-        x = self.transformer.drop(tok_emb + pos_emb)
-
-        if timing:
-            self._sync_device(device)
-            timing.embedding = (time.perf_counter() - t0) * 1000
-            t0 = time.perf_counter()
+        with record_function("embedding"):
+            pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
+            tok_emb = self.transformer.wte(idx)
+            pos_emb = self.transformer.wpe(pos)
+            x = self.transformer.drop(tok_emb + pos_emb)
 
         # Transformer blocks
         for i, block in enumerate(self.transformer.h):
-            if timing:
-                block_start = time.perf_counter()
-
-            x = block(x)
-
-            if timing:
-                self._sync_device(device)
-                timing.blocks.append((time.perf_counter() - block_start) * 1000)
+            with record_function(f"block_{i}"):
+                x = block(x)
 
         # Final layer norm
-        if timing:
-            t0 = time.perf_counter()
+        with record_function("ln_f"):
+            x = self.transformer.ln_f(x)
 
-        x = self.transformer.ln_f(x)
-
-        if timing:
-            self._sync_device(device)
-            timing.ln_f = (time.perf_counter() - t0) * 1000
-            t0 = time.perf_counter()
-
-        # LM head
+        # LM head and loss
         if targets is not None:
-            logits = self.lm_head(x)
-
-            if timing:
-                self._sync_device(device)
-                timing.lm_head = (time.perf_counter() - t0) * 1000
-                t0 = time.perf_counter()
-
-            # Loss
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
-
-            if timing:
-                self._sync_device(device)
-                timing.loss = (time.perf_counter() - t0) * 1000
+            with record_function("lm_head"):
+                logits = self.lm_head(x)
+            with record_function("loss"):
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
         else:
             # inference: only compute logits for last position
-            logits = self.lm_head(x[:, [-1], :])
+            with record_function("lm_head"):
+                logits = self.lm_head(x[:, [-1], :])
             loss = None
-
-            if timing:
-                self._sync_device(device)
-                timing.lm_head = (time.perf_counter() - t0) * 1000
-
-        if timing:
-            timing.total = timing.embedding + sum(timing.blocks) + timing.ln_f + timing.lm_head + timing.loss
-            self.last_timing = timing
 
         return logits, loss
 

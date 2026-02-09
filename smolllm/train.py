@@ -11,6 +11,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,10 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import DataLoader, IterableDataset
 
+from torch.profiler import record_function
+
 from smolllm.model import GPT, GPTConfig
+from smolllm.profiler import ProfileConfig, ProfilerManager
 from smolllm.tokenizer import Tokenizer
 
 
@@ -172,6 +176,14 @@ class TrainConfig:
     # device
     device: str = "auto"
 
+    # profiling
+    profile: bool = False
+    profile_wait_steps: int = 5
+    profile_warmup_steps: int = 3
+    profile_active_steps: int = 5
+    profile_output_dir: str = "profile_logs"
+    verbose_timing: bool = False  # Show detailed timing breakdown per iteration
+
     @property
     def tokens_per_batch(self) -> int:
         """Tokens per micro batch."""
@@ -186,6 +198,16 @@ class TrainConfig:
     def eval_iters(self) -> int:
         """Number of evaluation iterations."""
         return max(1, self.eval_tokens // self.tokens_per_batch)
+
+    def get_profile_config(self) -> ProfileConfig:
+        """Create ProfileConfig from training config."""
+        return ProfileConfig(
+            enabled=self.profile,
+            wait_steps=self.profile_wait_steps,
+            warmup_steps=self.profile_warmup_steps,
+            active_steps=self.profile_active_steps,
+            output_dir=self.profile_output_dir,
+        )
 
 
 class StreamingTextDataset(IterableDataset):
@@ -606,7 +628,6 @@ def train(config: TrainConfig) -> None:
         dropout=config.dropout,
     )
     model = GPT(model_config).to(device)
-    model.timing_enabled = True  # Enable forward pass timing
 
     # Log model info
     logger.info("-" * 70)
@@ -658,6 +679,20 @@ def train(config: TrainConfig) -> None:
     # Create batch iterator
     batch_iterator = BatchIterator(dataset, config.batch_size, device)
 
+    # Setup profiler if enabled
+    profile_config = config.get_profile_config()
+    profiler_manager: ProfilerManager | None = None
+    if profile_config.enabled:
+        profiler_manager = ProfilerManager(config=profile_config, device=device)
+        logger.info("-" * 70)
+        logger.info("Profiling configuration:")
+        logger.info(f"  Wait steps: {profile_config.wait_steps}")
+        logger.info(f"  Warmup steps: {profile_config.warmup_steps}")
+        logger.info(f"  Active steps: {profile_config.active_steps}")
+        logger.info(f"  Total profiled steps: {profile_config.total_steps}")
+        logger.info(f"  Output directory: {profile_config.output_dir}")
+        logger.info("-" * 70)
+
     # Training state
     logger.info("")
     logger.info("Starting training...")
@@ -678,169 +713,185 @@ def train(config: TrainConfig) -> None:
     # Gradient accumulation setup
     grad_accum_steps = config.gradient_accumulation_steps
 
-    for iter_num in range(config.max_iters):
-        with latency.timer() as total_timer:
-            # Update learning rate
-            lr = get_lr(iter_num, config)
-            for param_group in optimizer.param_groups:
-                param_group["lr"] = lr
+    # Create profiler context (use nullcontext if profiling is disabled)
+    profiler_context = profiler_manager.create_profiler() if profiler_manager else nullcontext()
 
-            # Gradient accumulation loop
-            optimizer.zero_grad(set_to_none=True)
-            accum_loss = 0.0
-            data_time = 0.0
-            forward_time = 0.0
-            backward_time = 0.0
-            loss_item_time = 0.0
+    with profiler_context:
+        for iter_num in range(config.max_iters):
+            with latency.timer() as total_timer:
+                # Update learning rate
+                lr = get_lr(iter_num, config)
+                for param_group in optimizer.param_groups:
+                    param_group["lr"] = lr
 
-            for micro_step in range(grad_accum_steps):
-                # Data loading
-                with latency.timer() as t:
-                    x, y = batch_iterator.get_batch()
-                data_time += t.elapsed
+                # Gradient accumulation loop
+                optimizer.zero_grad(set_to_none=True)
+                accum_loss = 0.0
+                data_time = 0.0
+                forward_time = 0.0
+                backward_time = 0.0
+                loss_item_time = 0.0
 
-                # Forward pass
-                with latency.timer() as t:
-                    _, loss = model(x, y)
-                forward_time += t.elapsed
+                for micro_step in range(grad_accum_steps):
+                    # Data loading
+                    with record_function("data_loading"):
+                        with latency.timer() as t:
+                            x, y = batch_iterator.get_batch()
+                        data_time += t.elapsed
 
-                # Backward pass
-                with latency.timer() as t:
-                    scaled_loss = loss / grad_accum_steps
-                    scaled_loss.backward()
-                backward_time += t.elapsed
+                    # Forward pass
+                    with record_function("forward"):
+                        with latency.timer() as t:
+                            _, loss = model(x, y)
+                        forward_time += t.elapsed
 
-                # Loss sync (forces GPU sync)
-                with latency.timer() as t:
-                    accum_loss += loss.item()
-                loss_item_time += t.elapsed
+                    # Backward pass
+                    with record_function("backward"):
+                        with latency.timer() as t:
+                            scaled_loss = loss / grad_accum_steps
+                            scaled_loss.backward()
+                        backward_time += t.elapsed
 
-            # Update timing averages
-            latency.update("data", data_time)
-            latency.update("forward", forward_time)
-            latency.update("backward", backward_time)
-            latency.update("loss_item", loss_item_time)
+                    # Loss sync (forces GPU sync)
+                    with latency.timer() as t:
+                        accum_loss += loss.item()
+                    loss_item_time += t.elapsed
 
-            # Average loss over accumulation steps
-            accum_loss = accum_loss / grad_accum_steps
+                # Update timing averages
+                latency.update("data", data_time)
+                latency.update("forward", forward_time)
+                latency.update("backward", backward_time)
+                latency.update("loss_item", loss_item_time)
 
-            # Gradient clipping
-            with latency.timer() as t:
-                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            latency.update("clip_grad", t.elapsed)
+                # Average loss over accumulation steps
+                accum_loss = accum_loss / grad_accum_steps
 
-            # Optimizer step
-            with latency.timer() as t:
-                optimizer.step()
-            latency.update("optimizer", t.elapsed)
+                # Gradient clipping
+                with record_function("clip_grad"):
+                    with latency.timer() as t:
+                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    latency.update("clip_grad", t.elapsed)
 
-        latency.update("total", total_timer.elapsed)
+                # Optimizer step
+                with record_function("optimizer_step"):
+                    with latency.timer() as t:
+                        optimizer.step()
+                    latency.update("optimizer", t.elapsed)
 
-        # Update running averages
-        loss_avg.update(accum_loss)
+            latency.update("total", total_timer.elapsed)
 
-        # Logging
-        if iter_num % config.log_interval == 0:
-            iter_end = time.time()
-            dt = iter_end - iter_start
-            iter_start = iter_end
+            # Step the profiler after each training iteration
+            if profiler_manager is not None:
+                profiler_manager.step()
 
-            # Tokens per second includes all accumulation steps
-            tokens_per_iter = config.tokens_per_batch * grad_accum_steps
-            tokens_per_sec = tokens_per_iter * config.log_interval / dt if dt > 0 else 0
-            tokens_per_sec_avg.update(tokens_per_sec)
+            # Update running averages
+            loss_avg.update(accum_loss)
 
-            # Progress info
-            progress = (iter_num + 1) / config.max_iters * 100
-            elapsed = iter_end - train_start
-            if iter_num > 0:
-                eta = elapsed / iter_num * (config.max_iters - iter_num)
-            else:
-                eta = 0
+            # Logging
+            if iter_num % config.log_interval == 0:
+                iter_end = time.time()
+                dt = iter_end - iter_start
+                iter_start = iter_end
 
-            # Build log message
-            msg = (
-                f"iter {iter_num:5d}/{config.max_iters} ({progress:5.1f}%) | "
-                f"loss {accum_loss:.4f} (avg {loss_avg.average():.4f}) | "
-                f"grad {grad_norm:.2f} | lr {lr:.2e} | "
-                f"{tokens_per_sec:,.0f} tok/s | "
-                f"elapsed {format_time(elapsed)} | ETA {format_time(eta)}"
-            )
-            logger.info(msg)
+                # Tokens per second includes all accumulation steps
+                tokens_per_iter = config.tokens_per_batch * grad_accum_steps
+                tokens_per_sec = tokens_per_iter * config.log_interval / dt if dt > 0 else 0
+                tokens_per_sec_avg.update(tokens_per_sec)
 
-            # Log time breakdown
-            timing = latency.get_summary()
-            total_ms = timing["total"]
-            accounted = timing['data'] + timing['forward'] + timing['backward'] + timing['loss_item'] + timing['clip_grad'] + timing['optimizer']
-            other_ms = total_ms - accounted
-            logger.info(
-                f"  time: data {timing['data']:.1f} | fwd {timing['forward']:.1f} | "
-                f"bwd {timing['backward']:.1f} | loss_sync {timing['loss_item']:.1f} | "
-                f"clip {timing['clip_grad']:.1f} | opt {timing['optimizer']:.1f} | "
-                f"other {other_ms:.1f} | total {total_ms:.1f}ms"
-            )
-
-            # Log forward pass breakdown
-            if model.last_timing is not None:
-                logger.info(f"  fwd: {model.last_timing}")
-            # Log detailed data loading breakdown
-            logger.info(f"  data: {batch_iterator.get_timing_summary()}")
-
-            # Log dataset-level timing every 100 iters
-            if iter_num > 0 and iter_num % 100 == 0:
-                logger.info(f"  dataset (cumulative): {dataset.get_timing_summary()}")
-
-            # Log GPU utilization
-            gpu_info = get_gpu_utilization()
-            if gpu_info:
-                gpu_util, mem_used, mem_total, mem_util = gpu_info
-                if gpu_util is not None:
-                    logger.info(
-                        f"  gpu: util {gpu_util:.0f}% | mem {mem_used:.1f}/{mem_total:.1f}GB ({mem_util:.0f}%)"
-                    )
+                # Progress info
+                progress = (iter_num + 1) / config.max_iters * 100
+                elapsed = iter_end - train_start
+                if iter_num > 0:
+                    eta = elapsed / iter_num * (config.max_iters - iter_num)
                 else:
-                    logger.info(f"  gpu: mem {mem_used:.1f}/{mem_total:.1f}GB")
+                    eta = 0
 
-        # Evaluation and checkpointing
-        if iter_num > 0 and iter_num % config.eval_interval == 0:
-            eval_loss = estimate_loss(model, batch_iterator, config)
+                # Build log message
+                msg = (
+                    f"iter {iter_num:5d}/{config.max_iters} ({progress:5.1f}%) | "
+                    f"loss {accum_loss:.4f} (avg {loss_avg.average():.4f}) | "
+                    f"grad {grad_norm:.2f} | lr {lr:.2e} | "
+                    f"{tokens_per_sec:,.0f} tok/s | "
+                    f"elapsed {format_time(elapsed)} | ETA {format_time(eta)}"
+                )
+                logger.info(msg)
 
-            # Log evaluation
-            logger.info("-" * 70)
-            logger.info(f"Evaluation at iter {iter_num}:")
-            logger.info(f"  Train loss (avg): {loss_avg.average():.4f}")
-            logger.info(f"  Eval loss:        {eval_loss:.4f}")
+                # Log detailed timing breakdown (only with --verbose_timing)
+                if config.verbose_timing:
+                    timing = latency.get_summary()
+                    total_ms = timing["total"]
+                    accounted = timing['data'] + timing['forward'] + timing['backward'] + timing['loss_item'] + timing['clip_grad'] + timing['optimizer']
+                    other_ms = total_ms - accounted
+                    logger.info(
+                        f"  time: data {timing['data']:.1f} | fwd {timing['forward']:.1f} | "
+                        f"bwd {timing['backward']:.1f} | loss_sync {timing['loss_item']:.1f} | "
+                        f"clip {timing['clip_grad']:.1f} | opt {timing['optimizer']:.1f} | "
+                        f"other {other_ms:.1f} | total {total_ms:.1f}ms"
+                    )
 
-            # GPU memory info
-            mem_info = get_gpu_memory_info()
-            if mem_info:
-                logger.info(f"  {mem_info}")
+                    # Log detailed data loading breakdown
+                    logger.info(f"  data: {batch_iterator.get_timing_summary()}")
 
-            if eval_loss < best_loss:
-                improvement = (best_loss - eval_loss) / best_loss * 100 if best_loss != float("inf") else 0
-                best_loss = eval_loss
-                checkpoint = {
-                    "model": model.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "model_config": asdict(model_config),
-                    "iter_num": iter_num,
-                    "best_loss": best_loss,
-                }
-                torch.save(checkpoint, checkpoint_dir / "best_model.pt")
-                logger.info(f"  New best model saved! (loss: {best_loss:.4f}, improvement: {improvement:.1f}%)")
-            else:
-                logger.info(f"  Best loss so far: {best_loss:.4f}")
-            logger.info("-" * 70)
+                    # Log dataset-level timing every 100 iters
+                    if iter_num > 0 and iter_num % 100 == 0:
+                        logger.info(f"  dataset (cumulative): {dataset.get_timing_summary()}")
 
-        # Generate sample
-        if iter_num > 0 and iter_num % config.sample_interval == 0:
-            logger.info("")
-            logger.info(f"Sample generation at iter {iter_num}:")
-            sample = generate_sample(model, tokenizer, device, prompt="The", max_tokens=config.sample_tokens)
-            # Truncate and clean up sample for logging
-            sample_display = sample.replace("\n", " ")[:200]
-            logger.info(f"  >>> {sample_display}...")
-            logger.info("")
+                    # Log GPU utilization
+                    gpu_info = get_gpu_utilization()
+                    if gpu_info:
+                        gpu_util, mem_used, mem_total, mem_util = gpu_info
+                        if gpu_util is not None:
+                            logger.info(
+                                f"  gpu: util {gpu_util:.0f}% | mem {mem_used:.1f}/{mem_total:.1f}GB ({mem_util:.0f}%)"
+                            )
+                        else:
+                            logger.info(f"  gpu: mem {mem_used:.1f}/{mem_total:.1f}GB")
+
+            # Evaluation and checkpointing
+            if iter_num > 0 and iter_num % config.eval_interval == 0:
+                eval_loss = estimate_loss(model, batch_iterator, config)
+
+                # Log evaluation
+                logger.info("-" * 70)
+                logger.info(f"Evaluation at iter {iter_num}:")
+                logger.info(f"  Train loss (avg): {loss_avg.average():.4f}")
+                logger.info(f"  Eval loss:        {eval_loss:.4f}")
+
+                # GPU memory info
+                mem_info = get_gpu_memory_info()
+                if mem_info:
+                    logger.info(f"  {mem_info}")
+
+                if eval_loss < best_loss:
+                    improvement = (best_loss - eval_loss) / best_loss * 100 if best_loss != float("inf") else 0
+                    best_loss = eval_loss
+                    checkpoint = {
+                        "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "model_config": asdict(model_config),
+                        "iter_num": iter_num,
+                        "best_loss": best_loss,
+                    }
+                    torch.save(checkpoint, checkpoint_dir / "best_model.pt")
+                    logger.info(f"  New best model saved! (loss: {best_loss:.4f}, improvement: {improvement:.1f}%)")
+                else:
+                    logger.info(f"  Best loss so far: {best_loss:.4f}")
+                logger.info("-" * 70)
+
+            # Generate sample
+            if iter_num > 0 and iter_num % config.sample_interval == 0:
+                logger.info("")
+                logger.info(f"Sample generation at iter {iter_num}:")
+                sample = generate_sample(model, tokenizer, device, prompt="The", max_tokens=config.sample_tokens)
+                # Truncate and clean up sample for logging
+                sample_display = sample.replace("\n", " ")[:200]
+                logger.info(f"  >>> {sample_display}...")
+                logger.info("")
+
+    # Print profiler summary if profiling was enabled
+    if profiler_manager is not None and profiler_manager.is_complete:
+        logger.info("")
+        logger.info(profiler_manager.get_summary())
 
     # Training complete
     train_end = time.time()
@@ -922,6 +973,14 @@ def main():
     # Device
     parser.add_argument("--device", type=str, default="auto", help="Device (auto, cpu, cuda, mps)")
 
+    # Profiling args
+    parser.add_argument("--profile", action="store_true", help="Enable PyTorch profiler")
+    parser.add_argument("--profile_wait_steps", type=int, default=5, help="Steps to wait before profiling starts")
+    parser.add_argument("--profile_warmup_steps", type=int, default=3, help="Warmup steps for profiler")
+    parser.add_argument("--profile_active_steps", type=int, default=5, help="Steps to actively profile")
+    parser.add_argument("--profile_output_dir", type=str, default="profile_logs", help="Directory for profiler output")
+    parser.add_argument("--verbose_timing", action="store_true", help="Show detailed timing breakdown per iteration")
+
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -945,6 +1004,12 @@ def main():
         sample_interval=args.sample_interval,
         checkpoint_dir=args.checkpoint_dir,
         device=args.device,
+        profile=args.profile,
+        profile_wait_steps=args.profile_wait_steps,
+        profile_warmup_steps=args.profile_warmup_steps,
+        profile_active_steps=args.profile_active_steps,
+        profile_output_dir=args.profile_output_dir,
+        verbose_timing=args.verbose_timing,
     )
 
     train(config)
