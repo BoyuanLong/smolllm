@@ -271,6 +271,234 @@ def evaluate_example(
     return is_correct
 
 
+def preprocess_task(
+    tokenizer: Tokenizer,
+    data: list[dict],
+    task_meta: dict,
+    max_seq_len: int,
+) -> tuple[list[dict], list[list[int]], list[int], list[int]]:
+    """Preprocess ALL examples in a task upfront on CPU.
+
+    Returns:
+        examples_meta: list of dicts with keys:
+            example_idx, task_type, gold, num_sequences, flat_offset, start_indices, end_indices
+        flat_tokens: flat list of all token sequences across all examples
+        flat_start_indices: start index for each sequence in flat_tokens
+        flat_end_indices: end index for each sequence in flat_tokens
+    """
+    task_type = task_meta['task_type']
+    num_fewshot = task_meta['num_fewshot']
+    continuation_delimiter = task_meta['continuation_delimiter']
+
+    examples_meta = []
+    flat_tokens = []
+    flat_start_indices = []
+    flat_end_indices = []
+
+    for idx in range(len(data)):
+        item = data[idx]
+
+        # Sample few-shot examples (same RNG as evaluate_example)
+        fewshot_examples = []
+        if num_fewshot > 0:
+            rng = random.Random(1234 + idx)
+            available_indices = [i for i in range(len(data)) if i != idx]
+            fewshot_indices = rng.sample(available_indices, min(num_fewshot, len(available_indices)))
+            fewshot_examples = [data[i] for i in fewshot_indices]
+
+        # Render prompts and batch sequences based on task type
+        if task_type == 'multiple_choice':
+            prompts = render_prompts_mc(item, continuation_delimiter, fewshot_examples)
+            tokens, start_idxs, end_idxs = batch_sequences_mc(tokenizer, prompts)
+        elif task_type == 'schema':
+            prompts = render_prompts_schema(item, continuation_delimiter, fewshot_examples)
+            tokens, start_idxs, end_idxs = batch_sequences_schema(tokenizer, prompts)
+        elif task_type == 'language_modeling':
+            prompts = render_prompts_lm(item, continuation_delimiter, fewshot_examples)
+            tokens, start_idxs, end_idxs = batch_sequences_lm(tokenizer, prompts)
+        else:
+            raise ValueError(f"Unsupported task type: {task_type}")
+
+        # Truncate sequences to max length and adjust indices
+        new_tokens, new_start_idxs, new_end_idxs = [], [], []
+        for t, s, e in zip(tokens, start_idxs, end_idxs):
+            if len(t) > max_seq_len:
+                num_to_crop = len(t) - max_seq_len
+                new_tokens.append(t[-max_seq_len:])
+                new_start_idxs.append(max(0, s - num_to_crop))
+                new_end_idxs.append(e - num_to_crop)
+            else:
+                new_tokens.append(t)
+                new_start_idxs.append(s)
+                new_end_idxs.append(e)
+        tokens, start_idxs, end_idxs = new_tokens, new_start_idxs, new_end_idxs
+
+        flat_offset = len(flat_tokens)
+        num_sequences = len(tokens)
+
+        gold = item.get('gold', None)
+
+        examples_meta.append({
+            'example_idx': idx,
+            'task_type': task_type,
+            'gold': gold,
+            'num_sequences': num_sequences,
+            'flat_offset': flat_offset,
+            'start_indices': start_idxs,
+            'end_indices': end_idxs,
+        })
+
+        flat_tokens.extend(tokens)
+        flat_start_indices.extend(start_idxs)
+        flat_end_indices.extend(end_idxs)
+
+    return examples_meta, flat_tokens, flat_start_indices, flat_end_indices
+
+
+def create_batches(
+    flat_tokens: list[list[int]],
+    block_size: int,
+    eval_batch_size: int = 64,
+) -> tuple[list[torch.Tensor], list[int]]:
+    """Create fixed-shape (eval_batch_size, block_size) batches from flat token sequences.
+
+    Sequences are sorted by length to minimize padding waste. A sort-order mapping
+    is returned so results can be mapped back to original indices.
+
+    Returns:
+        batches: list of (eval_batch_size, block_size) tensors
+        sort_order: list mapping sorted index -> original flat index
+    """
+    if not flat_tokens:
+        return [], []
+
+    # Sort by length (stable sort preserves relative order for equal lengths)
+    sort_order = sorted(range(len(flat_tokens)), key=lambda i: len(flat_tokens[i]))
+
+    # Create padded batches
+    pad_token_id = 0
+    batches = []
+
+    for batch_start in range(0, len(sort_order), eval_batch_size):
+        batch_indices = sort_order[batch_start:batch_start + eval_batch_size]
+
+        # Pad batch to eval_batch_size if needed (last batch may be smaller)
+        num_real = len(batch_indices)
+        # Create the tensor with padding
+        input_ids = torch.full((eval_batch_size, block_size), pad_token_id, dtype=torch.long)
+        for i, orig_idx in enumerate(batch_indices):
+            seq = flat_tokens[orig_idx]
+            seq_len = min(len(seq), block_size)
+            input_ids[i, :seq_len] = torch.tensor(seq[:seq_len], dtype=torch.long)
+
+        batches.append(input_ids)
+
+    return batches, sort_order
+
+
+@torch.no_grad()
+def batched_forward(
+    model: GPT,
+    batches: list[torch.Tensor],
+    device: torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Run forward_model on each batch, collecting losses and predictions on GPU.
+
+    Returns:
+        all_losses: list of (B, T) loss tensors, one per batch
+        all_predictions: list of (B, T) prediction tensors, one per batch
+    """
+    all_losses = []
+    all_predictions = []
+
+    for batch in batches:
+        batch = batch.to(device)
+        losses, predictions = forward_model(model, batch)
+        all_losses.append(losses)
+        all_predictions.append(predictions)
+
+    return all_losses, all_predictions
+
+
+def compute_task_correctness(
+    examples_meta: list[dict],
+    all_losses: list[torch.Tensor],
+    all_predictions: list[torch.Tensor],
+    flat_tokens: list[list[int]],
+    sort_order: list[int],
+    eval_batch_size: int,
+    device: torch.device,
+) -> int:
+    """Compute correctness for all examples using batched forward results.
+
+    Uses the sort_order mapping to look up each sequence's losses/predictions
+    from the batched results.
+
+    Returns:
+        Number of correct examples.
+    """
+    if not examples_meta:
+        return 0
+
+    # Build reverse mapping: original flat index -> (batch_idx, position_in_batch)
+    reverse_map = {}
+    for sorted_pos, orig_idx in enumerate(sort_order):
+        batch_idx = sorted_pos // eval_batch_size
+        pos_in_batch = sorted_pos % eval_batch_size
+        reverse_map[orig_idx] = (batch_idx, pos_in_batch)
+
+    correct = 0
+
+    for meta in examples_meta:
+        task_type = meta['task_type']
+        gold = meta['gold']
+        num_sequences = meta['num_sequences']
+        flat_offset = meta['flat_offset']
+        start_indices = meta['start_indices']
+        end_indices = meta['end_indices']
+
+        if task_type == 'language_modeling':
+            # LM: single sequence, compare predicted tokens to actual
+            orig_flat_idx = flat_offset
+            batch_idx, pos = reverse_map[orig_flat_idx]
+            predictions = all_predictions[batch_idx]
+            losses_batch = all_losses[batch_idx]
+
+            si = start_indices[0]
+            ei = end_indices[0]
+
+            predicted_tokens = predictions[pos, si-1:ei-1]
+            # Reconstruct actual tokens from flat_tokens
+            actual_tokens = torch.tensor(
+                flat_tokens[orig_flat_idx][si:ei], dtype=torch.long, device=device
+            )
+            is_correct = torch.all(predicted_tokens == actual_tokens).item()
+            if is_correct:
+                correct += 1
+
+        elif task_type in ['multiple_choice', 'schema']:
+            # MC/schema: compute mean loss per choice, pick argmin
+            mean_losses = []
+            for seq_i in range(num_sequences):
+                orig_flat_idx = flat_offset + seq_i
+                batch_idx, pos = reverse_map[orig_flat_idx]
+                losses_batch = all_losses[batch_idx]
+
+                si = start_indices[seq_i]
+                ei = end_indices[seq_i]
+
+                mean_loss = losses_batch[pos, si-1:ei-1].mean().item()
+                mean_losses.append(mean_loss)
+
+            pred_idx = mean_losses.index(min(mean_losses))
+            if pred_idx == gold:
+                correct += 1
+        else:
+            raise ValueError(f"Unsupported task type: {task_type}")
+
+    return correct
+
+
 def evaluate_task(
     model: GPT,
     tokenizer: Tokenizer,
@@ -278,13 +506,29 @@ def evaluate_task(
     device: torch.device,
     task_meta: dict,
     max_seq_len: int,
+    eval_batch_size: int = 64,
 ) -> float:
-    """Evaluate a single task and return accuracy."""
-    correct = 0
-    for idx in range(len(data)):
-        is_correct = evaluate_example(idx, model, tokenizer, data, device, task_meta, max_seq_len)
-        if is_correct:
-            correct += 1
+    """Evaluate a single task using batched forward passes and return accuracy."""
+    # 1. Preprocess all examples
+    examples_meta, flat_tokens, flat_start_indices, flat_end_indices = preprocess_task(
+        tokenizer, data, task_meta, max_seq_len
+    )
+
+    if not examples_meta:
+        return 0.0
+
+    # 2. Create fixed-shape batches
+    batches, sort_order = create_batches(flat_tokens, max_seq_len, eval_batch_size)
+
+    # 3. Run batched forward
+    all_losses, all_predictions = batched_forward(model, batches, device)
+
+    # 4. Compute correctness
+    correct = compute_task_correctness(
+        examples_meta, all_losses, all_predictions,
+        flat_tokens, sort_order, eval_batch_size, device
+    )
+
     return correct / len(data)
 
 
