@@ -124,28 +124,30 @@ class Tokenizer:
             return _parse_chunk(corpus)
 
     def _parse_texts(self, texts: Iterable[str], batch_size: int = 1000) -> dict[bytes, int]:
-        """Parse multiple texts into word frequencies, processing in batches."""
+        """Parse texts into word frequencies using parallel batch processing."""
         word_freq: dict[bytes, int] = defaultdict(int)
-
-        # Collect texts into batches for parallel processing
         batch: list[str] = []
-        for text in texts:
-            batch.append(text)
-            if len(batch) >= batch_size:
-                with ProcessPoolExecutor() as executor:
-                    batch_results = list(executor.map(_parse_chunk, batch))
-                for chunk_freq in batch_results:
-                    for word_bytes, freq in chunk_freq.items():
-                        word_freq[word_bytes] += freq
-                batch = []
+        pending = []
 
-        # Process remaining texts
-        if batch:
-            with ProcessPoolExecutor() as executor:
-                batch_results = list(executor.map(_parse_chunk, batch))
-            for chunk_freq in batch_results:
-                for word_bytes, freq in chunk_freq.items():
-                    word_freq[word_bytes] += freq
+        with ProcessPoolExecutor() as executor:
+            for text in texts:
+                batch.append(text)
+                if len(batch) >= batch_size:
+                    pending.append(executor.submit(_parse_chunk_batch, batch))
+                    batch = []
+                    # Collect results periodically to bound memory
+                    if len(pending) >= 16:
+                        for future in pending:
+                            for wb, freq in future.result().items():
+                                word_freq[wb] += freq
+                        pending = []
+
+            if batch:
+                pending.append(executor.submit(_parse_chunk_batch, batch))
+
+            for future in pending:
+                for wb, freq in future.result().items():
+                    word_freq[wb] += freq
 
         return dict(word_freq)
 
@@ -169,7 +171,8 @@ class Tokenizer:
         if vocab_size <= 256:
             return self.merges
 
-        # Parse corpus into word frequencies
+        # Phase 1: Count word frequencies across corpus
+        print("Counting word frequencies across corpus...")
         if isinstance(corpus, str):
             word_freq = self._parse_corpus(corpus)
         else:
@@ -177,6 +180,9 @@ class Tokenizer:
 
         if not word_freq:
             return self.merges
+
+        total_occurrences = sum(word_freq.values())
+        print(f"  Found {len(word_freq):,} unique words ({total_occurrences:,} total occurrences)")
 
         # Convert word frequencies to Word objects
         words = [
@@ -189,14 +195,17 @@ class Tokenizer:
         self._build_pair_tracker(words, tracker)
         tracker.build_heap()
 
-        # Main merge loop
+        # Phase 2: Iterative pair merging
         num_merges = vocab_size - 256
+        print(f"Learning {num_merges:,} merges...")
         for merge_idx in range(num_merges):
             result = tracker.pop_best_pair()
             if result is None:
                 break
 
             pair, freq = result
+            if (merge_idx + 1) % 1000 == 0 or merge_idx == 0:
+                print(f"  Merge {merge_idx + 1:,}/{num_merges:,} (freq={freq:,})")
             new_token = 256 + merge_idx
             self.merges[pair] = new_token
             self.vocab[new_token] = self.vocab[pair[0]] + self.vocab[pair[1]]
@@ -461,4 +470,15 @@ def _parse_chunk(corpus: str) -> dict[bytes, int]:
     for match in pattern.finditer(corpus):
         word_bytes = match.group().encode("utf-8")
         word_freq[word_bytes] += 1
+    return word_freq
+
+
+def _parse_chunk_batch(texts: list[str]) -> dict[bytes, int]:
+    """Parse a batch of texts and return combined word frequency counts."""
+    pattern = regex.compile(GPT4_SPLIT_PATTERN)
+    word_freq: dict[bytes, int] = defaultdict(int)
+    for text in texts:
+        for match in pattern.finditer(text):
+            word_bytes = match.group().encode("utf-8")
+            word_freq[word_bytes] += 1
     return word_freq
