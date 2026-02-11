@@ -14,6 +14,18 @@ import regex
 # GPT-4 regex pattern for pre-tokenization
 GPT4_SPLIT_PATTERN = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
 
+SPECIAL_TOKENS = [
+    "<|bos|>",
+    "<|user_start|>",
+    "<|user_end|>",
+    "<|assistant_start|>",
+    "<|assistant_end|>",
+    "<|python_start|>",
+    "<|python_end|>",
+    "<|output_start|>",
+    "<|output_end|>",
+]
+
 
 @dataclass
 class Word:
@@ -413,6 +425,151 @@ class Tokenizer:
 
         byte_sequence = b"".join(get_bytes(t) for t in tokens)
         return byte_sequence.decode("utf-8", errors="replace")
+
+
+class TiktokenTokenizer:
+    """BPE Tokenizer that trains with the Tokenizer class but encodes/decodes via tiktoken."""
+
+    def __init__(self):
+        self._base = Tokenizer()
+        self._encoding: "tiktoken.Encoding | None" = None
+        self.special_tokens: dict[str, int] = {}
+        self.vocab_size: int = 0
+
+    def train(
+        self, corpus: Union[str, Iterable[str]], vocab_size: int, batch_size: int = 1000
+    ) -> dict[tuple[int, int], int]:
+        """Train the tokenizer, reserving the top IDs for special tokens.
+
+        Args:
+            corpus: Either a single string or an iterable of strings.
+            vocab_size: Total vocabulary size including special tokens.
+            batch_size: Number of texts to process in parallel when corpus is an iterator.
+
+        Returns:
+            Dictionary mapping byte pairs to merged token IDs.
+        """
+        self.vocab_size = vocab_size
+        num_special = len(SPECIAL_TOKENS)
+        base_vocab_size = vocab_size - num_special
+
+        merges = self._base.train(corpus, base_vocab_size, batch_size=batch_size)
+
+        # Assign special token IDs at the top of the vocab range
+        special_start = vocab_size - num_special
+        self.special_tokens = {
+            token: special_start + i for i, token in enumerate(SPECIAL_TOKENS)
+        }
+
+        self._build_encoding()
+        return merges
+
+    def _build_encoding(self) -> None:
+        """Build a tiktoken.Encoding from the trained BPE merges."""
+        import tiktoken
+
+        # Build mergeable_ranks: dict[bytes, int] mapping each token's bytes to its ID
+        mergeable_ranks: dict[bytes, int] = {}
+        for token_id, token_bytes in self._base.vocab.items():
+            mergeable_ranks[token_bytes] = token_id
+
+        self._encoding = tiktoken.Encoding(
+            name="smolllm",
+            pat_str=GPT4_SPLIT_PATTERN,
+            mergeable_ranks=mergeable_ranks,
+            special_tokens=self.special_tokens,
+        )
+
+    def encode(self, text: str) -> list[int]:
+        """Encode text into token IDs, recognizing special tokens."""
+        assert self._encoding is not None, "Tokenizer not trained or loaded"
+        return self._encoding.encode(text, allowed_special="all")
+
+    def encode_ordinary(self, text: str) -> list[int]:
+        """Encode text into token IDs, treating special tokens as regular text."""
+        assert self._encoding is not None, "Tokenizer not trained or loaded"
+        return self._encoding.encode_ordinary(text)
+
+    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+        """Encode multiple texts into token IDs."""
+        return [self.encode(text) for text in texts]
+
+    def decode(self, tokens: list[int]) -> str:
+        """Decode token IDs back to text."""
+        assert self._encoding is not None, "Tokenizer not trained or loaded"
+        return self._encoding.decode(tokens)
+
+    def get_token_lengths(self) -> list[int]:
+        """Return the byte length of each token in the vocabulary.
+
+        Returns:
+            List of byte lengths, indexed by token ID (length = vocab_size).
+        """
+        lengths = [0] * self.vocab_size
+
+        # Base vocab + merged tokens from the underlying tokenizer
+        for token_id, token_bytes in self._base.vocab.items():
+            lengths[token_id] = len(token_bytes)
+
+        # Special tokens: byte length of the literal string
+        for token_str, token_id in self.special_tokens.items():
+            lengths[token_id] = len(token_str.encode("utf-8"))
+
+        return lengths
+
+    def get_token_lengths_tensor(self, device: str = "cpu") -> "torch.Tensor":
+        """Return token lengths as a tensor for BPB computation."""
+        import torch
+
+        lengths = self.get_token_lengths()
+        return torch.tensor(lengths, dtype=torch.float32, device=device)
+
+    def save(self, path: str) -> None:
+        """Save the tokenizer to a JSON file."""
+        import json
+
+        token_lengths = self.get_token_lengths()
+
+        data = {
+            "merges": [[list(pair), token_id] for pair, token_id in self._base.merges.items()],
+            "vocab_size": self.vocab_size,
+            "special_tokens": self.special_tokens,
+            "token_lengths": token_lengths,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+    @classmethod
+    def load(cls, path: str) -> "TiktokenTokenizer":
+        """Load a tokenizer from a JSON file.
+
+        Args:
+            path: Path to the saved tokenizer file.
+
+        Returns:
+            A TiktokenTokenizer instance ready for encoding/decoding.
+        """
+        import json
+
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        tokenizer = cls()
+        tokenizer.vocab_size = data["vocab_size"]
+        tokenizer.special_tokens = data["special_tokens"]
+
+        # Reconstruct the base tokenizer from merges
+        tokenizer._base.vocab = {i: bytes([i]) for i in range(256)}
+        tokenizer._base.merges = {}
+        for pair_list, token_id in data["merges"]:
+            pair = (pair_list[0], pair_list[1])
+            tokenizer._base.merges[pair] = token_id
+            tokenizer._base.vocab[token_id] = (
+                tokenizer._base.vocab[pair[0]] + tokenizer._base.vocab[pair[1]]
+            )
+
+        tokenizer._build_encoding()
+        return tokenizer
 
 
 def _encode_word_standalone(word_bytes: bytes, merges: dict[tuple[int, int], int]) -> list[int]:
