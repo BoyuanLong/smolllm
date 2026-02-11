@@ -239,6 +239,8 @@ def estimate_loss(
     model: GPT,
     eval_loader,
     config: TrainConfig,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> float:
     """Estimate loss over eval_iters batches using the eval loader."""
     model.eval()
@@ -248,7 +250,8 @@ def estimate_loss(
     for i, (x, y) in enumerate(eval_loader):
         if i >= config.eval_iters:
             break
-        _, loss = model(x, y)
+        with torch.amp.autocast(device_type=device_type, dtype=amp_dtype):
+            _, loss = model(x, y)
         losses.append(loss.item())
 
     model.train()
@@ -264,6 +267,8 @@ def generate_sample(
     device: torch.device,
     prompt: str = "The",
     max_tokens: int = 100,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> str:
     """Generate a text sample from the model."""
     model.eval()
@@ -273,7 +278,8 @@ def generate_sample(
     x = torch.tensor([tokens], dtype=torch.long, device=device)
 
     # Generate
-    y = model.generate(x, max_new_tokens=max_tokens, temperature=0.8, top_k=40)
+    with torch.amp.autocast(device_type=device_type, dtype=amp_dtype):
+        y = model.generate(x, max_new_tokens=max_tokens, temperature=0.8, top_k=40)
 
     # Decode
     output = tokenizer.decode(y[0].tolist())
@@ -289,6 +295,24 @@ def format_time(seconds: float) -> str:
         return f"{seconds / 60:.1f}m"
     else:
         return f"{seconds / 3600:.1f}h"
+
+
+def get_autocast_config(device: torch.device) -> tuple[torch.dtype, bool, str]:
+    """Determine autocast dtype, whether to use GradScaler, and device_type.
+
+    Returns:
+        (amp_dtype, use_scaler, device_type)
+    """
+    device_type = device.type
+    if device_type == "cuda":
+        if torch.cuda.is_bf16_supported():
+            return torch.bfloat16, False, device_type
+        else:
+            return torch.float16, True, device_type
+    elif device_type == "mps":
+        return torch.float16, False, device_type
+    else:
+        return torch.bfloat16, False, "cpu"
 
 
 def get_gpu_memory_info() -> str | None:
@@ -356,6 +380,11 @@ def train(config: TrainConfig) -> None:
     else:
         device = torch.device(config.device)
     logger.info(f"Device: {device}")
+
+    # Mixed precision setup
+    amp_dtype, use_scaler, device_type = get_autocast_config(device)
+    scaler = torch.amp.GradScaler(device_type) if use_scaler else None
+    logger.info(f"Mixed precision: {amp_dtype}, scaler: {use_scaler}")
 
     # Load tokenizer
     logger.info(f"Loading tokenizer from {config.tokenizer_path}")
@@ -512,13 +541,17 @@ def train(config: TrainConfig) -> None:
 
                     # Forward pass
                     with latency.timer() as t:
-                        _, loss = model(x, y)
+                        with torch.amp.autocast(device_type=device_type, dtype=amp_dtype):
+                            _, loss = model(x, y)
                     forward_time += t.elapsed
 
                     # Backward pass
                     with latency.timer() as t:
                         scaled_loss = loss / grad_accum_steps
-                        scaled_loss.backward()
+                        if scaler is not None:
+                            scaler.scale(scaled_loss).backward()
+                        else:
+                            scaled_loss.backward()
                     backward_time += t.elapsed
 
                     # Loss sync (forces GPU sync)
@@ -537,12 +570,18 @@ def train(config: TrainConfig) -> None:
 
                 # Gradient clipping
                 with latency.timer() as t:
+                    if scaler is not None:
+                        scaler.unscale_(optimizer)
                     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 latency.update("clip_grad", t.elapsed)
 
                 # Optimizer step
                 with latency.timer() as t:
-                    optimizer.step()
+                    if scaler is not None:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
                 latency.update("optimizer", t.elapsed)
 
             latency.update("total", total_timer.elapsed)
@@ -635,7 +674,7 @@ def train(config: TrainConfig) -> None:
 
             # Evaluation and checkpointing
             if iter_num > 0 and iter_num % config.eval_interval == 0:
-                eval_loss = estimate_loss(model, eval_loader, config)
+                eval_loss = estimate_loss(model, eval_loader, config, device_type, amp_dtype)
 
                 # Log evaluation
                 logger.info("-" * 70)
@@ -658,6 +697,8 @@ def train(config: TrainConfig) -> None:
                         "iter_num": iter_num,
                         "best_loss": best_loss,
                     }
+                    if scaler is not None:
+                        checkpoint["scaler"] = scaler.state_dict()
                     torch.save(checkpoint, checkpoint_dir / "best_model.pt")
                     logger.info(f"  New best model saved! (loss: {best_loss:.4f}, improvement: {improvement:.1f}%)")
                 else:
@@ -675,7 +716,7 @@ def train(config: TrainConfig) -> None:
             if iter_num > 0 and iter_num % config.sample_interval == 0:
                 logger.info("")
                 logger.info(f"Sample generation at iter {iter_num}:")
-                sample = generate_sample(model, tokenizer, device, prompt="The", max_tokens=config.sample_tokens)
+                sample = generate_sample(model, tokenizer, device, prompt="The", max_tokens=config.sample_tokens, device_type=device_type, amp_dtype=amp_dtype)
                 # Truncate and clean up sample for logging
                 sample_display = sample.replace("\n", " ")[:200]
                 logger.info(f"  >>> {sample_display}...")
@@ -697,6 +738,8 @@ def train(config: TrainConfig) -> None:
                     device,
                     max_seq_len=config.block_size,
                     max_per_task=config.core_max_per_task,
+                    device_type=device_type,
+                    amp_dtype=amp_dtype,
                 )
                 logger.info(f"  CORE metric: {core_results['core_metric']:.4f}")
                 logger.info("-" * 70)
@@ -720,6 +763,8 @@ def train(config: TrainConfig) -> None:
                     tokenizer,
                     device,
                     max_batches=config.eval_iters,
+                    device_type=device_type,
+                    amp_dtype=amp_dtype,
                 )
                 logger.info(f"  BPB: {bpb_results['bpb']:.4f}")
                 logger.info(f"  Avg token length: {bpb_results['avg_token_length']:.2f} bytes")
@@ -759,6 +804,8 @@ def train(config: TrainConfig) -> None:
         "iter_num": config.max_iters,
         "best_loss": best_loss,
     }
+    if scaler is not None:
+        checkpoint["scaler"] = scaler.state_dict()
     torch.save(checkpoint, checkpoint_dir / "final_model.pt")
 
     # Final summary

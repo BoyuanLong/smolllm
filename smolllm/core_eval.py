@@ -170,7 +170,12 @@ def batch_sequences_lm(tokenizer: Tokenizer, prompts: list[str]):
 
 
 @torch.no_grad()
-def forward_model(model: GPT, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def forward_model(
+    model: GPT,
+    input_ids: torch.Tensor,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Take BxT tensor of token ids, return BxT tensor of losses and argmax predictions.
     The last column of losses is set to nan because we don't have autoregressive targets there.
@@ -178,7 +183,8 @@ def forward_model(model: GPT, input_ids: torch.Tensor) -> tuple[torch.Tensor, to
     batch_size, seq_len = input_ids.size()
     # Pass input_ids as targets to get logits for all positions
     # (without targets, model only returns last-position logits for inference)
-    outputs, _ = model(input_ids, input_ids)  # GPT returns (logits, loss)
+    with torch.amp.autocast(device_type=device_type, dtype=amp_dtype):
+        outputs, _ = model(input_ids, input_ids)  # GPT returns (logits, loss)
     # Roll the tensor to the left by one position to get the (autoregressive) target ids
     target_ids = torch.roll(input_ids, shifts=-1, dims=1)
     # Calculate cross entropy at all positions
@@ -401,6 +407,8 @@ def batched_forward(
     model: GPT,
     batches: list[torch.Tensor],
     device: torch.device,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Run forward_model on each batch, collecting losses and predictions on GPU.
 
@@ -413,7 +421,7 @@ def batched_forward(
 
     for batch in batches:
         batch = batch.to(device)
-        losses, predictions = forward_model(model, batch)
+        losses, predictions = forward_model(model, batch, device_type, amp_dtype)
         all_losses.append(losses)
         all_predictions.append(predictions)
 
@@ -507,6 +515,8 @@ def evaluate_task(
     task_meta: dict,
     max_seq_len: int,
     eval_batch_size: int = 64,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> float:
     """Evaluate a single task using batched forward passes and return accuracy."""
     # 1. Preprocess all examples
@@ -521,7 +531,7 @@ def evaluate_task(
     batches, sort_order = create_batches(flat_tokens, max_seq_len, eval_batch_size)
 
     # 3. Run batched forward
-    all_losses, all_predictions = batched_forward(model, batches, device)
+    all_losses, all_predictions = batched_forward(model, batches, device, device_type, amp_dtype)
 
     # 4. Compute correctness
     correct = compute_task_correctness(
@@ -539,6 +549,8 @@ def evaluate_core(
     max_seq_len: int,
     max_per_task: int = -1,
     cache_dir: Path | None = None,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> dict:
     """
     Evaluate a model on the CORE benchmark.
@@ -550,6 +562,8 @@ def evaluate_core(
         max_seq_len: Maximum sequence length (model's block_size)
         max_per_task: Maximum examples per task (-1 for all)
         cache_dir: Directory to cache eval bundle (default: ~/.cache/smolllm)
+        device_type: Device type string for autocast.
+        amp_dtype: Dtype for autocast.
 
     Returns:
         Dict with results, centered_results, and core_metric
@@ -604,7 +618,7 @@ def evaluate_core(
         if max_per_task > 0:
             data = data[:max_per_task]
 
-        accuracy = evaluate_task(model, tokenizer, data, device, task_meta, max_seq_len)
+        accuracy = evaluate_task(model, tokenizer, data, device, task_meta, max_seq_len, device_type=device_type, amp_dtype=amp_dtype)
         results[label] = accuracy
 
         random_baseline = random_baselines[label]

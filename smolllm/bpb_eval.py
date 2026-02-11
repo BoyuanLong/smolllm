@@ -26,6 +26,8 @@ def compute_bpb(
     tokenizer: "Tokenizer",
     device: torch.device,
     max_batches: int | None = None,
+    device_type: str = "cpu",
+    amp_dtype: torch.dtype = torch.bfloat16,
 ) -> dict:
     """Compute bits per byte (BPB) on the evaluation set.
 
@@ -35,6 +37,8 @@ def compute_bpb(
         tokenizer: Tokenizer with vocabulary for token length lookup.
         device: Device to run evaluation on.
         max_batches: Maximum number of batches to evaluate (None = all).
+        device_type: Device type string for autocast.
+        amp_dtype: Dtype for autocast.
 
     Returns:
         Dictionary with:
@@ -58,7 +62,8 @@ def compute_bpb(
             break
 
         # Forward pass to get logits
-        logits, _ = model(x, y)
+        with torch.amp.autocast(device_type=device_type, dtype=amp_dtype):
+            logits, _ = model(x, y)
 
         # Compute per-token cross entropy loss (no reduction)
         # logits: (B, T, vocab_size), y: (B, T)

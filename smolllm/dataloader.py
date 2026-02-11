@@ -197,6 +197,7 @@ class DataLoader:
         self.batch_size = batch_size
         self.device = device
         self.infinite = infinite
+        self.use_pin_memory = device.type == "cuda"
 
         self.buffer = TokenBuffer(files, tokenizer, shuffle=shuffle)
 
@@ -235,8 +236,11 @@ class DataLoader:
         y = chunk[1:].reshape(B, T)
 
         t0 = time.perf_counter()
-        x = x.to(self.device)
-        y = y.to(self.device)
+        if self.use_pin_memory:
+            x = x.pin_memory()
+            y = y.pin_memory()
+        x = x.to(self.device, non_blocking=True)
+        y = y.to(self.device, non_blocking=True)
         self._timing["to_device"].append(time.perf_counter() - t0)
 
         self._timing["total"].append(time.perf_counter() - t_total)
