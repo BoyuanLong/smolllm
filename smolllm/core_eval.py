@@ -16,6 +16,7 @@ import time
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 from jinja2 import Template
@@ -56,64 +57,62 @@ def download_eval_bundle(cache_dir: Path) -> Path:
 
 
 # -----------------------------------------------------------------------------
-# Prompt rendering utilities
+# Prompt rendering utilities — templates cached at module level
 
-def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
-    """Render complete prompts for a multiple choice question."""
-    template_str = """
-{%- for example in fewshot_examples -%}
+_MC_TEMPLATE = Template("""{%- for example in fewshot_examples -%}
 {{ example.query }}{{ continuation_delimiter }}{{ example.choices[example.gold] }}
 
 {% endfor -%}
-{{ item.query }}{{ continuation_delimiter }}{{ choice }}""".strip()
-    template = Template(template_str)
+{{ item.query }}{{ continuation_delimiter }}{{ choice }}""")
+
+_SCHEMA_TEMPLATE = Template("""{%- for example in fewshot_examples -%}
+{{ example.context_options[example.gold] }}{{ continuation_delimiter }}{{ example.continuation }}
+
+{% endfor -%}
+{{ context }}{{ continuation_delimiter }}{{ item.continuation }}""")
+
+_LM_TEMPLATE = Template("""{%- for example in fewshot_examples -%}
+{{ example.context | trim }}{{ continuation_delimiter }}{{ example.continuation }}
+
+{% endfor -%}
+{{ item.context | trim }}{{ continuation_delimiter }}{% if include_continuation %}{{ item.continuation }}{% endif %}""")
+
+
+def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
+    """Render complete prompts for a multiple choice question."""
     fewshot_examples = fewshot_examples or []
     context = {
         'fewshot_examples': fewshot_examples,
         'continuation_delimiter': continuation_delimiter,
         'item': item
     }
-    prompts = [template.render(choice=choice, **context) for choice in item['choices']]
+    prompts = [_MC_TEMPLATE.render(choice=choice, **context) for choice in item['choices']]
     return prompts
 
 
 def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a schema question."""
-    template_str = """
-{%- for example in fewshot_examples -%}
-{{ example.context_options[example.gold] }}{{ continuation_delimiter }}{{ example.continuation }}
-
-{% endfor -%}
-{{ context }}{{ continuation_delimiter }}{{ item.continuation }}""".strip()
-    template = Template(template_str)
     fewshot_examples = fewshot_examples or []
     context = {
         'fewshot_examples': fewshot_examples,
         'continuation_delimiter': continuation_delimiter,
         'item': item
     }
-    prompts = [template.render(context=context_option, **context)
+    prompts = [_SCHEMA_TEMPLATE.render(context=context_option, **context)
                for context_option in item['context_options']]
     return prompts
 
 
 def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompt for a language modeling task."""
-    template_str = """
-{%- for example in fewshot_examples -%}
-{{ example.context | trim }}{{ continuation_delimiter }}{{ example.continuation }}
-
-{% endfor -%}
-{{ item.context | trim }}{{ continuation_delimiter }}{% if include_continuation %}{{ item.continuation }}{% endif %}""".strip()
-    template = Template(template_str)
     fewshot_examples = fewshot_examples or []
     context = {
         'fewshot_examples': fewshot_examples,
         'continuation_delimiter': continuation_delimiter,
         'item': item
     }
-    prompt_without = template.render(include_continuation=False, **context)
-    prompt_with = template.render(include_continuation=True, **context)
+    prompt_without = _LM_TEMPLATE.render(include_continuation=False, **context)
+    prompt_with = _LM_TEMPLATE.render(include_continuation=True, **context)
     prompt_without = prompt_without.strip()
     return [prompt_without, prompt_with]
 
@@ -296,10 +295,15 @@ def preprocess_task(
     num_fewshot = task_meta['num_fewshot']
     continuation_delimiter = task_meta['continuation_delimiter']
 
-    examples_meta = []
-    flat_tokens = []
-    flat_start_indices = []
-    flat_end_indices = []
+    # --- Phase 1: Collect all prompts and metadata ---
+    # Precompute full_indices once (avoids per-example list comprehension)
+    full_indices = list(range(len(data)))
+
+    # Per-example metadata accumulated during prompt rendering
+    # Each entry: (num_prompts, gold, prompt_group_type)
+    # prompt_group_type: 'mc', 'schema', or 'lm'
+    example_info = []
+    all_prompts: list[str] = []
 
     for idx in range(len(data)):
         item = data[idx]
@@ -308,22 +312,61 @@ def preprocess_task(
         fewshot_examples = []
         if num_fewshot > 0:
             rng = random.Random(1234 + idx)
-            available_indices = [i for i in range(len(data)) if i != idx]
+            available_indices = full_indices[:idx] + full_indices[idx + 1:]
             fewshot_indices = rng.sample(available_indices, min(num_fewshot, len(available_indices)))
             fewshot_examples = [data[i] for i in fewshot_indices]
 
-        # Render prompts and batch sequences based on task type
+        # Render prompts based on task type
         if task_type == 'multiple_choice':
             prompts = render_prompts_mc(item, continuation_delimiter, fewshot_examples)
-            tokens, start_idxs, end_idxs = batch_sequences_mc(tokenizer, prompts)
         elif task_type == 'schema':
             prompts = render_prompts_schema(item, continuation_delimiter, fewshot_examples)
-            tokens, start_idxs, end_idxs = batch_sequences_schema(tokenizer, prompts)
         elif task_type == 'language_modeling':
             prompts = render_prompts_lm(item, continuation_delimiter, fewshot_examples)
-            tokens, start_idxs, end_idxs = batch_sequences_lm(tokenizer, prompts)
         else:
             raise ValueError(f"Unsupported task type: {task_type}")
+
+        prompt_offset = len(all_prompts)
+        all_prompts.extend(prompts)
+        example_info.append((idx, len(prompts), item.get('gold', None), prompt_offset))
+
+    # --- Phase 2: Batch tokenize all prompts at once ---
+    if all_prompts:
+        if hasattr(tokenizer, 'encode_ordinary_batch'):
+            all_tokens = tokenizer.encode_ordinary_batch(all_prompts)
+        elif hasattr(tokenizer, 'encode_batch'):
+            all_tokens = tokenizer.encode_batch(all_prompts)
+        else:
+            all_tokens = [tokenizer.encode(p) for p in all_prompts]
+    else:
+        all_tokens = []
+
+    # --- Phase 3: Distribute tokenized results per-example ---
+    examples_meta = []
+    flat_tokens = []
+    flat_start_indices = []
+    flat_end_indices = []
+
+    for idx, num_prompts, gold, prompt_offset in example_info:
+        tokens = all_tokens[prompt_offset:prompt_offset + num_prompts]
+
+        # Compute start/end indices (same logic as batch_sequences_mc/schema/lm)
+        if task_type == 'multiple_choice':
+            answer_start_idx = find_common_length(tokens, direction='left')
+            start_idxs = [answer_start_idx] * num_prompts
+            end_idxs = [len(t) for t in tokens]
+        elif task_type == 'schema':
+            suffix_length = find_common_length(tokens, direction='right')
+            end_idxs = [len(t) for t in tokens]
+            start_idxs = [ei - suffix_length for ei in end_idxs]
+        elif task_type == 'language_modeling':
+            tokens_without, tokens_with = tokens
+            start_idx, end_idx = len(tokens_without), len(tokens_with)
+            assert start_idx < end_idx, "prompt without is supposed to be a prefix of prompt with"
+            assert tokens_without == tokens_with[:start_idx], "prompt without is supposed to be a prefix of prompt with"
+            tokens = [tokens_with]
+            start_idxs = [start_idx]
+            end_idxs = [end_idx]
 
         # Truncate sequences to max length and adjust indices
         new_tokens, new_start_idxs, new_end_idxs = [], [], []
@@ -341,8 +384,6 @@ def preprocess_task(
 
         flat_offset = len(flat_tokens)
         num_sequences = len(tokens)
-
-        gold = item.get('gold', None)
 
         examples_meta.append({
             'example_idx': idx,
@@ -381,23 +422,21 @@ def create_batches(
     # Sort by length (stable sort preserves relative order for equal lengths)
     sort_order = sorted(range(len(flat_tokens)), key=lambda i: len(flat_tokens[i]))
 
-    # Create padded batches
+    # Create padded batches using numpy (fast C-level fill, zero-copy to torch)
     pad_token_id = 0
     batches = []
 
     for batch_start in range(0, len(sort_order), eval_batch_size):
         batch_indices = sort_order[batch_start:batch_start + eval_batch_size]
 
-        # Pad batch to eval_batch_size if needed (last batch may be smaller)
-        num_real = len(batch_indices)
-        # Create the tensor with padding
-        input_ids = torch.full((eval_batch_size, block_size), pad_token_id, dtype=torch.long)
+        buf = np.zeros((eval_batch_size, block_size), dtype=np.int64)
+        # pad_token_id is 0, so np.zeros already fills with pad value
         for i, orig_idx in enumerate(batch_indices):
             seq = flat_tokens[orig_idx]
             seq_len = min(len(seq), block_size)
-            input_ids[i, :seq_len] = torch.tensor(seq[:seq_len], dtype=torch.long)
+            buf[i, :seq_len] = seq[:seq_len]
 
-        batches.append(input_ids)
+        batches.append(torch.from_numpy(buf))
 
     return batches, sort_order
 
@@ -457,7 +496,12 @@ def compute_task_correctness(
 
     correct = 0
 
-    for meta in examples_meta:
+    # Collect all MC/schema mean-loss tensors on GPU for a single transfer
+    mc_loss_tensors: list[torch.Tensor] = []
+    # Track (example_index_in_meta, num_sequences) for each MC/schema example
+    mc_example_info: list[tuple[int, int]] = []
+
+    for meta_i, meta in enumerate(examples_meta):
         task_type = meta['task_type']
         gold = meta['gold']
         num_sequences = meta['num_sequences']
@@ -470,7 +514,6 @@ def compute_task_correctness(
             orig_flat_idx = flat_offset
             batch_idx, pos = reverse_map[orig_flat_idx]
             predictions = all_predictions[batch_idx]
-            losses_batch = all_losses[batch_idx]
 
             si = start_indices[0]
             ei = end_indices[0]
@@ -485,8 +528,8 @@ def compute_task_correctness(
                 correct += 1
 
         elif task_type in ['multiple_choice', 'schema']:
-            # MC/schema: compute mean loss per choice, pick argmin
-            mean_losses = []
+            # Collect mean-loss tensors on GPU (no .item() yet)
+            mc_example_info.append((meta_i, num_sequences))
             for seq_i in range(num_sequences):
                 orig_flat_idx = flat_offset + seq_i
                 batch_idx, pos = reverse_map[orig_flat_idx]
@@ -495,14 +538,21 @@ def compute_task_correctness(
                 si = start_indices[seq_i]
                 ei = end_indices[seq_i]
 
-                mean_loss = losses_batch[pos, si-1:ei-1].mean().item()
-                mean_losses.append(mean_loss)
-
-            pred_idx = mean_losses.index(min(mean_losses))
-            if pred_idx == gold:
-                correct += 1
+                mc_loss_tensors.append(losses_batch[pos, si-1:ei-1].mean())
         else:
             raise ValueError(f"Unsupported task type: {task_type}")
+
+    # Single GPU→CPU sync for all MC/schema mean losses
+    if mc_loss_tensors:
+        all_mean_losses = torch.stack(mc_loss_tensors).tolist()
+        loss_offset = 0
+        for meta_i, num_sequences in mc_example_info:
+            meta = examples_meta[meta_i]
+            mean_losses = all_mean_losses[loss_offset:loss_offset + num_sequences]
+            loss_offset += num_sequences
+            pred_idx = mean_losses.index(min(mean_losses))
+            if pred_idx == meta['gold']:
+                correct += 1
 
     return correct
 
