@@ -176,19 +176,33 @@ class Tokenizer:
         Returns:
             Dictionary mapping byte pairs to merged token IDs.
         """
-        # Initialize vocab with byte values
-        self.vocab = {i: bytes([i]) for i in range(256)}
-        self.merges = {}
-
-        if vocab_size <= 256:
-            return self.merges
-
         # Phase 1: Count word frequencies across corpus
         print("Counting word frequencies across corpus...")
         if isinstance(corpus, str):
             word_freq = self._parse_corpus(corpus)
         else:
             word_freq = self._parse_texts(corpus, batch_size=batch_size)
+
+        return self.train_from_frequencies(word_freq, vocab_size)
+
+    def train_from_frequencies(
+        self, word_freq: dict[bytes, int], vocab_size: int
+    ) -> dict[tuple[int, int], int]:
+        """Train from pre-computed word frequencies (skips corpus parsing).
+
+        Args:
+            word_freq: Dictionary mapping word bytes to their frequency counts.
+            vocab_size: Target vocabulary size (256 base bytes + merges).
+
+        Returns:
+            Dictionary mapping byte pairs to merged token IDs.
+        """
+        # Initialize vocab with byte values
+        self.vocab = {i: bytes([i]) for i in range(256)}
+        self.merges = {}
+
+        if vocab_size <= 256:
+            return self.merges
 
         if not word_freq:
             return self.merges
@@ -464,6 +478,44 @@ class TiktokenTokenizer:
         self._build_encoding()
         return merges
 
+    def train_parallel(
+        self, shard_paths: list[str], vocab_size: int
+    ) -> dict[tuple[int, int], int]:
+        """Train on parquet shards with parallel word-frequency counting.
+
+        Args:
+            shard_paths: List of paths to parquet shard files.
+            vocab_size: Total vocabulary size including special tokens.
+
+        Returns:
+            Dictionary mapping byte pairs to merged token IDs.
+        """
+        self.vocab_size = vocab_size
+        num_special = len(SPECIAL_TOKENS)
+        base_vocab_size = vocab_size - num_special
+
+        # Parallel shard processing
+        print(f"Counting word frequencies across {len(shard_paths)} shard(s) in parallel...")
+        with ProcessPoolExecutor() as executor:
+            shard_freqs = list(executor.map(_parse_shard, shard_paths))
+
+        # Merge per-shard frequencies
+        word_freq: dict[bytes, int] = defaultdict(int)
+        for sf in shard_freqs:
+            for wb, freq in sf.items():
+                word_freq[wb] += freq
+
+        # Train BPE from merged frequencies
+        merges = self._base.train_from_frequencies(dict(word_freq), base_vocab_size)
+
+        # Assign special tokens and build tiktoken encoding
+        special_start = vocab_size - num_special
+        self.special_tokens = {
+            token: special_start + i for i, token in enumerate(SPECIAL_TOKENS)
+        }
+        self._build_encoding()
+        return merges
+
     def _build_encoding(self) -> None:
         """Build a tiktoken.Encoding from the trained BPE merges."""
         import tiktoken
@@ -644,4 +696,19 @@ def _parse_chunk_batch(texts: list[str]) -> dict[bytes, int]:
         for match in pattern.finditer(text):
             word_bytes = match.group().encode("utf-8")
             word_freq[word_bytes] += 1
+    return word_freq
+
+
+def _parse_shard(shard_path: str) -> dict[bytes, int]:
+    """Read a parquet shard and return word frequency counts."""
+    import pyarrow.parquet as pq
+
+    pattern = regex.compile(GPT4_SPLIT_PATTERN)
+    word_freq: dict[bytes, int] = defaultdict(int)
+    pf = pq.ParquetFile(shard_path)
+    for batch in pf.iter_batches(batch_size=1000, columns=["text"]):
+        for text in batch["text"].to_pylist():
+            if text:
+                for match in pattern.finditer(text):
+                    word_freq[match.group().encode("utf-8")] += 1
     return word_freq

@@ -66,11 +66,18 @@ def train_tokenizer(
     print(f"Data directory: {data_dir}")
     print(f"Output path: {output_path}")
 
+    # Collect shard paths
+    shard_files = sorted(glob.glob(str(data_dir / "*.parquet")))
+    if not shard_files:
+        raise FileNotFoundError(f"No parquet files found in {data_dir}")
+    if num_shards is not None:
+        shard_files = shard_files[:num_shards]
+    print(f"Using {len(shard_files)} shard(s)...")
+
     tokenizer = TiktokenTokenizer()
 
     start_time = time.time()
-    texts = iter_texts(data_dir, num_shards)
-    merges = tokenizer.train(texts, vocab_size=vocab_size, batch_size=batch_size)
+    merges = tokenizer.train_parallel(shard_files, vocab_size=vocab_size)
     elapsed = time.time() - start_time
 
     print(f"\nTraining complete in {elapsed:.1f}s")
