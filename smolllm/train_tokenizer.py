@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from smolllm.tokenizer import Tokenizer
+from smolllm.tokenizer import TiktokenTokenizer
 
 DATA_DIR = Path("data")
 OUTPUT_DIR = Path("checkpoints")
@@ -49,7 +49,7 @@ def train_tokenizer(
     output_path: Path,
     num_shards: int | None = None,
     batch_size: int = 1000,
-) -> Tokenizer:
+) -> TiktokenTokenizer:
     """Train a BPE tokenizer on the dataset.
 
     Args:
@@ -66,7 +66,7 @@ def train_tokenizer(
     print(f"Data directory: {data_dir}")
     print(f"Output path: {output_path}")
 
-    tokenizer = Tokenizer()
+    tokenizer = TiktokenTokenizer()
 
     start_time = time.time()
     texts = iter_texts(data_dir, num_shards)
@@ -75,7 +75,7 @@ def train_tokenizer(
 
     print(f"\nTraining complete in {elapsed:.1f}s")
     print(f"  Merges learned: {len(merges)}")
-    print(f"  Vocab size: {len(tokenizer.vocab)}")
+    print(f"  Vocab size: {tokenizer.vocab_size}")
 
     # Save tokenizer
     output_path.parent.mkdir(parents=True, exist_ok=True)

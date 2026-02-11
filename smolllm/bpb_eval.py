@@ -16,14 +16,14 @@ import torch.nn.functional as F
 
 if TYPE_CHECKING:
     from smolllm.model import GPT
-    from smolllm.tokenizer import Tokenizer
+    from smolllm.tokenizer import TiktokenTokenizer
 
 
 @torch.no_grad()
 def compute_bpb(
     model: "GPT",
     eval_loader,
-    tokenizer: "Tokenizer",
+    tokenizer: "TiktokenTokenizer",
     device: torch.device,
     max_batches: int | None = None,
     device_type: str = "cpu",

@@ -13,7 +13,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import torch
 
-from smolllm.tokenizer import Tokenizer
+from smolllm.tokenizer import TiktokenTokenizer
 
 logger = logging.getLogger("train")
 
@@ -59,12 +59,13 @@ class TokenBuffer:
     def __init__(
         self,
         files: list[Path],
-        tokenizer: Tokenizer,
+        tokenizer: TiktokenTokenizer,
         shuffle: bool = False,
     ):
         self.files = list(files)
         self.tokenizer = tokenizer
         self.shuffle = shuffle
+        self._bos_id: int = tokenizer.special_tokens["<|bos|>"]
 
         self._buffer = torch.tensor([], dtype=torch.long)
         self._file_iter: iter | None = None
@@ -138,9 +139,11 @@ class TokenBuffer:
         self.timing["tokenize"] += time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        # Flatten all token lists into a single 1-D tensor
+        # Flatten all token lists into a single 1-D tensor, prepending <|bos|> per document
+        bos = self._bos_id
         flat: list[int] = []
         for tl in token_lists:
+            flat.append(bos)
             flat.extend(tl)
         new_tokens = torch.tensor(flat, dtype=torch.long)
         # Concatenate with leftover buffer
@@ -186,7 +189,7 @@ class DataLoader:
     def __init__(
         self,
         files: list[Path],
-        tokenizer: Tokenizer,
+        tokenizer: TiktokenTokenizer,
         block_size: int,
         batch_size: int,
         device: torch.device,
@@ -346,7 +349,7 @@ class PrefetchDataLoader:
 
 def create_train_loader(
     config,
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     device: torch.device,
     train_files: list[Path],
 ) -> PrefetchDataLoader:
@@ -365,7 +368,7 @@ def create_train_loader(
 
 def create_eval_loader(
     config,
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     device: torch.device,
     eval_files: list[Path],
 ) -> DataLoader:

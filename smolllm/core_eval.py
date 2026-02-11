@@ -21,7 +21,7 @@ import yaml
 from jinja2 import Template
 
 from smolllm.model import GPT
-from smolllm.tokenizer import Tokenizer
+from smolllm.tokenizer import TiktokenTokenizer
 
 # URL for the evaluation bundle (same as nanochat)
 EVAL_BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
@@ -141,7 +141,7 @@ def stack_sequences(tokens, pad_token_id):
     return input_ids
 
 
-def batch_sequences_mc(tokenizer: Tokenizer, prompts: list[str]):
+def batch_sequences_mc(tokenizer: TiktokenTokenizer, prompts: list[str]):
     """Batch sequences for multiple choice tasks."""
     tokens = [tokenizer.encode(p) for p in prompts]
     answer_start_idx = find_common_length(tokens, direction='left')
@@ -150,7 +150,7 @@ def batch_sequences_mc(tokenizer: Tokenizer, prompts: list[str]):
     return tokens, start_indices, end_indices
 
 
-def batch_sequences_schema(tokenizer: Tokenizer, prompts: list[str]):
+def batch_sequences_schema(tokenizer: TiktokenTokenizer, prompts: list[str]):
     """Batch sequences for schema tasks."""
     tokens = [tokenizer.encode(p) for p in prompts]
     suffix_length = find_common_length(tokens, direction='right')
@@ -159,7 +159,7 @@ def batch_sequences_schema(tokenizer: Tokenizer, prompts: list[str]):
     return tokens, start_indices, end_indices
 
 
-def batch_sequences_lm(tokenizer: Tokenizer, prompts: list[str]):
+def batch_sequences_lm(tokenizer: TiktokenTokenizer, prompts: list[str]):
     """Batch sequences for language modeling tasks."""
     tokens = [tokenizer.encode(p) for p in prompts]
     tokens_without, tokens_with = tokens
@@ -204,7 +204,7 @@ def forward_model(
 def evaluate_example(
     idx: int,
     model: GPT,
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     data: list[dict],
     device: torch.device,
     task_meta: dict,
@@ -278,7 +278,7 @@ def evaluate_example(
 
 
 def preprocess_task(
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     data: list[dict],
     task_meta: dict,
     max_seq_len: int,
@@ -509,7 +509,7 @@ def compute_task_correctness(
 
 def evaluate_task(
     model: GPT,
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     data: list[dict],
     device: torch.device,
     task_meta: dict,
@@ -544,7 +544,7 @@ def evaluate_task(
 
 def evaluate_core(
     model: GPT,
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     device: torch.device,
     max_seq_len: int,
     max_per_task: int = -1,

@@ -491,8 +491,14 @@ class TiktokenTokenizer:
         return self._encoding.encode_ordinary(text)
 
     def encode_batch(self, texts: list[str]) -> list[list[int]]:
-        """Encode multiple texts into token IDs."""
-        return [self.encode(text) for text in texts]
+        """Encode multiple texts into token IDs (multi-threaded via tiktoken)."""
+        assert self._encoding is not None, "Tokenizer not trained or loaded"
+        return self._encoding.encode_ordinary_batch(texts)
+
+    def encode_ordinary_batch(self, texts: list[str]) -> list[list[int]]:
+        """Encode multiple texts, treating special tokens as regular text (multi-threaded)."""
+        assert self._encoding is not None, "Tokenizer not trained or loaded"
+        return self._encoding.encode_ordinary_batch(texts)
 
     def decode(self, tokens: list[int]) -> str:
         """Decode token IDs back to text."""

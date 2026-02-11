@@ -95,13 +95,24 @@ class TestTiktokenTokenizerEncode:
     """Tests for encoding methods."""
 
     def test_encode_batch(self):
-        """Batch encoding should match individual encoding."""
+        """Batch encoding should match individual encode_ordinary calls."""
         tok = TiktokenTokenizer()
         tok.train(CORPUS, vocab_size=300)
 
         texts = ["hello world", "the quick brown fox", "hello"]
         batch_result = tok.encode_batch(texts)
-        individual_results = [tok.encode(t) for t in texts]
+        individual_results = [tok.encode_ordinary(t) for t in texts]
+
+        assert batch_result == individual_results
+
+    def test_encode_ordinary_batch(self):
+        """encode_ordinary_batch should match individual encode_ordinary calls."""
+        tok = TiktokenTokenizer()
+        tok.train(CORPUS, vocab_size=300)
+
+        texts = ["hello world", "the quick brown fox", "hello", "café naïve"]
+        batch_result = tok.encode_ordinary_batch(texts)
+        individual_results = [tok.encode_ordinary(t) for t in texts]
 
         assert batch_result == individual_results
 

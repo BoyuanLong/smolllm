@@ -21,7 +21,7 @@ from smolllm.core_eval import evaluate_core
 from smolllm.dataloader import create_eval_loader, create_train_loader, split_shards
 from smolllm.model import GPT, GPTConfig
 from smolllm.profiler import ProfileConfig, ProfilerManager
-from smolllm.tokenizer import Tokenizer
+from smolllm.tokenizer import TiktokenTokenizer
 
 
 def setup_logging(checkpoint_dir: Path, log_file: str = "train.log") -> logging.Logger:
@@ -263,7 +263,7 @@ def estimate_loss(
 @torch.no_grad()
 def generate_sample(
     model: GPT,
-    tokenizer: Tokenizer,
+    tokenizer: TiktokenTokenizer,
     device: torch.device,
     prompt: str = "The",
     max_tokens: int = 100,
@@ -388,8 +388,8 @@ def train(config: TrainConfig) -> None:
 
     # Load tokenizer
     logger.info(f"Loading tokenizer from {config.tokenizer_path}")
-    tokenizer = Tokenizer.load(config.tokenizer_path)
-    vocab_size = len(tokenizer.vocab)
+    tokenizer = TiktokenTokenizer.load(config.tokenizer_path)
+    vocab_size = tokenizer.vocab_size
     logger.info(f"Vocab size: {vocab_size:,}")
 
     # Create data loaders with train/eval split
