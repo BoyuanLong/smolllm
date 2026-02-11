@@ -5,7 +5,7 @@ from __future__ import annotations
 import heapq
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from typing import Union
 
@@ -27,7 +27,7 @@ SPECIAL_TOKENS = [
 ]
 
 
-@dataclass
+@dataclass(slots=True)
 class Word:
     """Represents a word as a mutable sequence of tokens with frequency."""
 
@@ -221,8 +221,10 @@ class Tokenizer:
         self._build_pair_tracker(words, tracker)
         tracker.build_heap()
 
-        # Phase 2: Iterative pair merging
+        # Phase 2: Iterative pair merging with batched diff updates
         num_merges = vocab_size - 256
+        pair_freq = tracker.pair_freq
+        pair_to_words = tracker.pair_to_words
         print(f"Learning {num_merges:,} merges...")
         for merge_idx in range(num_merges):
             result = tracker.pop_best_pair()
@@ -236,59 +238,103 @@ class Tokenizer:
             self.merges[pair] = new_token
             self.vocab[new_token] = self.vocab[pair[0]] + self.vocab[pair[1]]
 
-            # Get words containing this pair
-            word_indices = list(tracker.pair_to_words.get(pair, set()))
-            affected_pairs: set[tuple[int, int]] = set()
+            # Pre-pop the merged pair from tracker (all occurrences become new_token)
+            word_indices = pair_to_words.pop(pair, set())
+            del pair_freq[pair]
+
+            a, b = pair
+            # Accumulators for batched tracker update
+            freq_delta: dict[tuple[int, int], int] = defaultdict(int)
+            words_to_add: dict[tuple[int, int], list[int]] = defaultdict(list)
+            words_to_remove: dict[tuple[int, int], list[int]] = defaultdict(list)
 
             for word_idx in word_indices:
                 word = words[word_idx]
-                # Remove old pairs from tracker
-                old_pairs = word.get_pairs()
-                for old_pair in old_pairs:
-                    tracker.remove_pair(old_pair, word_idx, word.frequency)
+                tokens = word.tokens
+                wf = word.frequency
 
-                # Merge pair in word
-                new_pairs = word.merge_pair(pair, new_token)
+                # Count old pairs (excluding the merged pair itself, already removed)
+                old_counts: dict[tuple[int, int], int] = defaultdict(int)
+                for i in range(len(tokens) - 1):
+                    p = (tokens[i], tokens[i + 1])
+                    if p != pair:
+                        old_counts[p] += 1
 
-                # Add new pairs to tracker
-                current_pairs = word.get_pairs()
-                for new_pair in current_pairs:
-                    tracker.add_pair(new_pair, word_idx, word.frequency)
-                    affected_pairs.add(new_pair)
+                # Inline merge: scan left-to-right, replace (a, b) -> new_token
+                new_tokens = []
+                i = 0
+                n = len(tokens)
+                while i < n:
+                    if i < n - 1 and tokens[i] == a and tokens[i + 1] == b:
+                        new_tokens.append(new_token)
+                        i += 2
+                    else:
+                        new_tokens.append(tokens[i])
+                        i += 1
+                word.tokens = new_tokens
 
-            # Push affected pairs back to heap
-            for affected_pair in affected_pairs:
-                tracker.push_pair(affected_pair)
+                # Count new pairs
+                new_counts: dict[tuple[int, int], int] = defaultdict(int)
+                for i in range(len(new_tokens) - 1):
+                    p = (new_tokens[i], new_tokens[i + 1])
+                    new_counts[p] += 1
+
+                # Compute diffs and accumulate
+                all_pairs = set(old_counts) | set(new_counts)
+                for p in all_pairs:
+                    oc = old_counts.get(p, 0)
+                    nc = new_counts.get(p, 0)
+                    if oc != nc:
+                        freq_delta[p] += (nc - oc) * wf
+                        if oc == 0 and nc > 0:
+                            words_to_add[p].append(word_idx)
+                        elif oc > 0 and nc == 0:
+                            words_to_remove[p].append(word_idx)
+
+            # Apply batched updates to tracker
+            affected_pairs: list[tuple[int, int]] = []
+            for p, delta in freq_delta.items():
+                if p in pair_freq:
+                    pair_freq[p] += delta
+                    if pair_freq[p] <= 0:
+                        del pair_freq[p]
+                        del pair_to_words[p]
+                        continue
+                else:
+                    if delta > 0:
+                        pair_freq[p] = delta
+                    else:
+                        continue
+
+                # Update word sets
+                if p in words_to_remove:
+                    word_set = pair_to_words[p]
+                    for wi in words_to_remove[p]:
+                        word_set.discard(wi)
+                if p in words_to_add:
+                    word_set = pair_to_words[p]
+                    for wi in words_to_add[p]:
+                        word_set.add(wi)
+
+                affected_pairs.append(p)
+
+            # Push affected pairs onto heap
+            for p in affected_pairs:
+                tracker.push_pair(p)
 
         return self.merges
 
     def _build_pair_tracker(self, words: list[Word], tracker: PairTracker) -> None:
         """Build pair tracking structures from words."""
-        # Use thread pool for memory-sharing (workers reference shared words list)
-        if len(words) > 1000:
-            num_workers = 4
-            chunk_size = len(words) // num_workers + 1
-            chunks = [(i, min(i + chunk_size, len(words))) for i in range(0, len(words), chunk_size)]
-
-            def process_chunk(chunk_range: tuple[int, int]) -> list[tuple[tuple[int, int], int, int]]:
-                start, end = chunk_range
-                results = []
-                for word_idx in range(start, end):
-                    word = words[word_idx]
-                    for pair in word.get_pairs():
-                        results.append((pair, word_idx, word.frequency))
-                return results
-
-            with ThreadPoolExecutor(max_workers=num_workers) as executor:
-                chunk_results = list(executor.map(process_chunk, chunks))
-
-            for results in chunk_results:
-                for pair, word_idx, freq in results:
-                    tracker.add_pair(pair, word_idx, freq)
-        else:
-            for word_idx, word in enumerate(words):
-                for pair in word.get_pairs():
-                    tracker.add_pair(pair, word_idx, word.frequency)
+        pair_freq = tracker.pair_freq
+        pair_to_words = tracker.pair_to_words
+        for word_idx, word in enumerate(words):
+            tokens = word.tokens
+            freq = word.frequency
+            for i in range(len(tokens) - 1):
+                pair = (tokens[i], tokens[i + 1])
+                pair_freq[pair] += freq
+                pair_to_words[pair].add(word_idx)
 
     def _encode_word(self, word_bytes: bytes) -> list[int]:
         """Encode a single word using BPE with min-rank merging."""
