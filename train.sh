@@ -2,14 +2,14 @@
 set -e
 
 # Default values
-NUM_SHARDS=${NUM_SHARDS:-10}
-VOCAB_SIZE=${VOCAB_SIZE:-8192}
+NUM_SHARDS=${NUM_SHARDS:-5}
+VOCAB_SIZE=${VOCAB_SIZE:-65536}
 SKIP_TOKENIZER=${SKIP_TOKENIZER:-0}
 
 # Model architecture
 DEPTH=${DEPTH:-6}                          # number of transformer layers (n_layer)
 ASPECT_RATIO=${ASPECT_RATIO:-64}           # base_dim = DEPTH * ASPECT_RATIO, then rounded up to HEAD_DIM multiple
-HEAD_DIM=${HEAD_DIM:-64}                   # dimension per attention head
+HEAD_DIM=${HEAD_DIM:-128}                   # dimension per attention head
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-512}            # context length (block_size)
 
 # Training
