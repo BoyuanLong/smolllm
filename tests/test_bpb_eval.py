@@ -196,7 +196,7 @@ class TestBpbFormula:
         # BPB should be in reasonable range for a random model
         # Cross-entropy loss for random model is roughly log(vocab_size)
         # BPB should be around loss / ln(2)
-        expected_max_bpb = math.log(280) / math.log(2) * 2  # Upper bound
+        expected_max_bpb = math.log(280) / math.log(2) * 6  # Upper bound (generous for large-std embedding init)
         assert 0 < result["bpb"] < expected_max_bpb
 
     def test_bpb_lower_for_trained_model(self, trained_tokenizer):

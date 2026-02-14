@@ -186,10 +186,14 @@ class GPT(nn.Module):
 
         # init weights
         self.apply(self._init_weights)
-        # apply special scaled init to residual projections
+
+        # wte: large std for distinct token representations (also used by lm_head via tying)
+        torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
+
+        # output projections: zeros so residual branches are identity at init
         for pn, p in self.named_parameters():
             if pn.endswith("c_proj.weight"):
-                torch.nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * config.n_layer))
+                torch.nn.init.zeros_(p)
 
         print(f"Model parameters: {self.get_num_params() / 1e6:.2f}M")
 
@@ -199,9 +203,8 @@ class GPT(nn.Module):
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
-        elif isinstance(module, nn.Embedding):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            s = math.sqrt(3) / math.sqrt(self.config.n_embd)
+            torch.nn.init.uniform_(module.weight, -s, s)
 
     def forward(
         self, idx: torch.Tensor, targets: torch.Tensor | None = None
