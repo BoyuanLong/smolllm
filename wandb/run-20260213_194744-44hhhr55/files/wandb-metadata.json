@@ -1,0 +1,61 @@
+{
+  "os": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.31",
+  "python": "CPython 3.13.12",
+  "startedAt": "2026-02-14T03:47:44.464218Z",
+  "args": [
+    "--num_shards",
+    "5",
+    "--n_layer",
+    "6",
+    "--n_head",
+    "3",
+    "--n_embd",
+    "384",
+    "--block_size",
+    "512",
+    "--max_iters",
+    "5000",
+    "--total_batch_size",
+    "16384",
+    "--batch_size",
+    "32",
+    "--core_interval",
+    "500",
+    "--bpb_interval",
+    "500",
+    "--loss_spike_threshold",
+    "2.0"
+  ],
+  "program": "-m smolllm.train",
+  "git": {
+    "remote": "git@github.com:BoyuanLong/smolllm.git",
+    "commit": "8b96af3884eae64249e72f7f2dd11b93f8587a91"
+  },
+  "email": "blongboyuan@gmail.com",
+  "root": "/home/boyuan/fun/smolllm",
+  "host": "Alienware",
+  "executable": "/home/boyuan/fun/smolllm/.venv/bin/python3",
+  "cpu_count": 8,
+  "cpu_count_logical": 16,
+  "gpu": "NVIDIA GeForce RTX 3080 Laptop GPU",
+  "gpu_count": 1,
+  "disk": {
+    "/": {
+      "total": "269427478528",
+      "used": "34947289088"
+    }
+  },
+  "memory": {
+    "total": "16592859136"
+  },
+  "gpu_nvidia": [
+    {
+      "name": "NVIDIA GeForce RTX 3080 Laptop GPU",
+      "memoryTotal": "17179869184",
+      "architecture": "Ampere",
+      "uuid": "GPU-998c9ccb-c78b-c23a-644e-7a2a7c71bd82"
+    }
+  ],
+  "cudaVersion": "13.0",
+  "writerId": "ad3c1i2vmt7a6djbgy61r5qbxx8wzaar"
+}

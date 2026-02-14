@@ -17,7 +17,7 @@ KV_RATIO=${KV_RATIO:-4}                    # Q-to-KV head ratio (1 = MHA, >1 = G
 DATA_PARAM_RATIO=${DATA_PARAM_RATIO:-20}  # Chinchilla data-to-param ratio (auto max_iters)
 TOTAL_BATCH_SIZE=${TOTAL_BATCH_SIZE:-16384} # total batch size in tokens
 DEVICE_BATCH_SIZE=${DEVICE_BATCH_SIZE:-32} # per-device micro batch size
-CORE_INTERVAL=${CORE_INTERVAL:-500}
+CORE_INTERVAL=${CORE_INTERVAL:-2500}
 BPB_INTERVAL=${BPB_INTERVAL:-500}
 LOSS_SPIKE_THRESHOLD=${LOSS_SPIKE_THRESHOLD:-2.0}
 
