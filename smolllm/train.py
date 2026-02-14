@@ -406,9 +406,18 @@ def generate_sample(
     tokens = tokenizer.encode(prompt)
     x = torch.tensor([tokens], dtype=torch.long, device=device)
 
+    # Get EOS token ID for early stopping
+    eos_token_id = tokenizer.special_tokens.get("<|eos|>")
+
     # Generate
     with torch.amp.autocast(device_type=device_type, dtype=amp_dtype):
-        y = model.generate(x, max_new_tokens=max_tokens, temperature=0.8, top_k=40)
+        y = model.generate(
+            x,
+            max_new_tokens=max_tokens,
+            temperature=0.8,
+            top_k=40,
+            eos_token_id=eos_token_id,
+        )
 
     # Decode
     output = tokenizer.decode(y[0].tolist())

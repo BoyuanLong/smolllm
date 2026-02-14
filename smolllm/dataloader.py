@@ -66,6 +66,7 @@ class TokenBuffer:
         self.tokenizer = tokenizer
         self.shuffle = shuffle
         self._bos_id: int = tokenizer.special_tokens["<|bos|>"]
+        self._eos_id: int = tokenizer.special_tokens["<|eos|>"]
 
         self._buffer = torch.tensor([], dtype=torch.long)
         self._file_iter: iter | None = None
@@ -139,12 +140,14 @@ class TokenBuffer:
         self.timing["tokenize"] += time.perf_counter() - t0
 
         t0 = time.perf_counter()
-        # Flatten all token lists into a single 1-D tensor, prepending <|bos|> per document
+        # Flatten all token lists into a single 1-D tensor, prepending <|bos|> and appending <|eos|> per document
         bos = self._bos_id
+        eos = self._eos_id
         flat: list[int] = []
         for tl in token_lists:
             flat.append(bos)
             flat.extend(tl)
+            flat.append(eos)
         new_tokens = torch.tensor(flat, dtype=torch.long)
         # Concatenate with leftover buffer
         if len(self._buffer) > 0:
@@ -211,6 +214,20 @@ class DataLoader:
             "total": deque(maxlen=100),
         }
 
+    def _mask_special_tokens(self, y: torch.Tensor) -> torch.Tensor:
+        """Mask BOS tokens in targets by setting them to -1.
+
+        Args:
+            y: Target tensor of shape (B, T)
+
+        Returns:
+            Masked tensor where BOS positions are set to -1 (ignored by cross_entropy)
+        """
+        bos_id = self.buffer._bos_id
+        y_masked = y.clone()
+        y_masked[y == bos_id] = -1
+        return y_masked
+
     def get_batch(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Get a single (x, y) batch.
 
@@ -237,6 +254,7 @@ class DataLoader:
         B, T = self.batch_size, self.block_size
         x = chunk[:-1].reshape(B, T)
         y = chunk[1:].reshape(B, T)
+        y = self._mask_special_tokens(y)
 
         t0 = time.perf_counter()
         if self.use_pin_memory:

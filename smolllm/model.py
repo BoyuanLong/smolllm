@@ -225,6 +225,7 @@ class GPT(nn.Module):
         max_new_tokens: int,
         temperature: float = 1.0,
         top_k: int | None = None,
+        eos_token_id: int | None = None,
     ) -> torch.Tensor:
         """Generate new tokens autoregressively.
 
@@ -233,9 +234,10 @@ class GPT(nn.Module):
             max_new_tokens: Number of tokens to generate
             temperature: Sampling temperature
             top_k: If set, only sample from top k tokens
+            eos_token_id: If set, stop generation when this token is sampled
 
         Returns:
-            Token indices of shape (batch_size, seq_len + max_new_tokens)
+            Token indices of shape (batch_size, seq_len + generated_tokens)
         """
         for _ in range(max_new_tokens):
             # crop context if needed
@@ -251,5 +253,9 @@ class GPT(nn.Module):
             probs = F.softmax(logits, dim=-1)
             idx_next = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, idx_next), dim=1)
+
+            # Stop if EOS token is generated
+            if eos_token_id is not None and (idx_next == eos_token_id).any():
+                break
 
         return idx

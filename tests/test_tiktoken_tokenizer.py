@@ -90,6 +90,20 @@ class TestTiktokenTokenizerSpecialTokens:
         assert ids[0] == tok.special_tokens["<|bos|>"]
         assert ids[-1] == tok.special_tokens["<|user_end|>"]
 
+    def test_eos_token_exists(self):
+        """EOS token should exist in special tokens."""
+        tok = TiktokenTokenizer()
+        tok.train(CORPUS, vocab_size=300)
+
+        # Verify EOS token is defined
+        assert "<|eos|>" in tok.special_tokens
+        assert "<|eos|>" in SPECIAL_TOKENS
+
+        # Verify EOS token encodes/decodes correctly
+        eos_id = tok.special_tokens["<|eos|>"]
+        assert tok.encode("<|eos|>") == [eos_id]
+        assert tok.decode([eos_id]) == "<|eos|>"
+
 
 class TestTiktokenTokenizerEncode:
     """Tests for encoding methods."""
