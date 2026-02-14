@@ -30,6 +30,19 @@ uv run python -m smolllm.train --num_shards 1
 
 # Run tests
 uv run pytest tests/ -v
+
+# Mid-training (Supervised Fine-tuning)
+# Download SFT datasets (including identity_conversations.jsonl)
+uv run python -m smolllm.prepare_sft_data --output_dir data/sft
+
+# Fine-tune from a pretrained checkpoint
+uv run python -m smolllm.mid_train --checkpoint_path checkpoints/best_model.pt
+
+# Or use the convenience script
+./mid_train.sh
+
+# Default SFT config: batch_size=16, total_batch_size=8192 tokens,
+# learning_rate=1e-4 (lower than pretraining), max_iters=10000
 ```
 
 ## Model Architecture
@@ -55,4 +68,23 @@ Model dimensions are derived from 4 knobs:
 
 ## Data
 
+### Pretraining Data
+
 Uses the `karpathy/fineweb-edu-100b-shuffle` dataset from Hugging Face. Data is downloaded to `data/` directory as parquet files.
+
+### Mid-training (SFT) Data
+
+Supervised fine-tuning uses a task mixture of conversational and instruction-following datasets:
+
+**Training mixture (848K examples):**
+- SmolTalk: 460K general conversation examples
+- MMLU (auxiliary_train): 100K multiple choice problems (ARC, MC_TEST, OBQA, RACE)
+- GSM8K: 8K math reasoning problems with calculator tool use
+- identity_conversations.jsonl: 1K synthetic identity conversations (2 epochs = 2K)
+- SimpleSpelling: 200K spelling examples ("spell the word X")
+- SpellingBee: 80K character counting ("how many 'r' in 'strawberry'")
+
+**Validation mixture (~39K examples):**
+- SmolTalk test: 24K examples
+- MMLU test: 5.2K examples (subset to match train ratio)
+- GSM8K test: 420 examples (subset to match train ratio)
