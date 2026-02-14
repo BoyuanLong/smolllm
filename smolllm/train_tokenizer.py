@@ -4,6 +4,7 @@
 import argparse
 import glob
 import time
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -41,6 +42,31 @@ def iter_texts(data_dir: Path, num_shards: int | None = None) -> Iterator[str]:
         for text in table["text"].to_pylist():
             if text:
                 yield text
+
+
+def print_tokenizer_stats(tokenizer: TiktokenTokenizer) -> None:
+    """Print stats about the trained tokenizer."""
+    token_lengths = tokenizer.get_token_lengths()
+    avg_bytes = sum(token_lengths) / len(token_lengths)
+    print(f"\nTokenizer stats:")
+    print(f"  Compression ratio: {avg_bytes:.2f} bytes/token")
+
+    # Token length distribution
+    length_counts = Counter(token_lengths)
+    max_len = max(length_counts)
+    print(f"  Token length distribution:")
+    for length in range(1, max_len + 1):
+        count = length_counts.get(length, 0)
+        if count > 0:
+            print(f"    {length:2d}-byte: {count:5d}")
+
+    # Longest tokens
+    vocab = tokenizer._base.vocab
+    tokens_by_length = sorted(vocab.items(), key=lambda x: len(x[1]), reverse=True)
+    print(f"  Longest tokens (top 10):")
+    for token_id, token_bytes in tokens_by_length[:10]:
+        decoded = token_bytes.decode("utf-8", errors="replace")
+        print(f"    [{token_id:5d}] ({len(token_bytes):2d}B): {decoded!r}")
 
 
 def train_tokenizer(
@@ -83,6 +109,8 @@ def train_tokenizer(
     print(f"\nTraining complete in {elapsed:.1f}s")
     print(f"  Merges learned: {len(merges)}")
     print(f"  Vocab size: {tokenizer.vocab_size}")
+
+    print_tokenizer_stats(tokenizer)
 
     # Save tokenizer
     output_path.parent.mkdir(parents=True, exist_ok=True)
