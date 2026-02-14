@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 import time
 from collections import deque
@@ -134,6 +135,114 @@ class LatencyTracker:
         return " | ".join(parts)
 
 
+class StabilityMonitor:
+    """Monitor training stability: NaN/Inf detection, loss spikes, per-layer grad/weight norms."""
+
+    def __init__(self, model: torch.nn.Module, config: "TrainConfig", logger: logging.Logger):
+        self.config = config
+        self.logger = logger
+        # Build param groups by walking named_parameters
+        self.param_groups: dict[str, list[tuple[str, torch.nn.Parameter]]] = {}
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            # Strip torch.compile prefix
+            clean = name.replace("_orig_mod.", "")
+            group = self._classify(clean)
+            if group not in self.param_groups:
+                self.param_groups[group] = []
+            self.param_groups[group].append((name, param))
+
+    @staticmethod
+    def _classify(name: str) -> str:
+        """Classify a parameter name into a group."""
+        # transformer.h.0.* -> block_0
+        for part in name.split("."):
+            if part == "h":
+                idx = name.split("h.")[1].split(".")[0]
+                return f"block_{idx}"
+        if "wte" in name or "wpe" in name:
+            return "embedding"
+        if "ln_f" in name:
+            return "ln_f"
+        if "lm_head" in name:
+            return "lm_head"
+        return "other"
+
+    def check_nan(self, loss: float, grad_norm: float | torch.Tensor, iter_num: int) -> bool:
+        """Return True if NaN/Inf detected in loss or grad_norm."""
+        gn = grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm
+        if math.isnan(loss) or math.isinf(loss):
+            self.logger.critical(f"STABILITY [iter {iter_num}] NaN/Inf detected: loss={loss}")
+            return True
+        if math.isnan(gn) or math.isinf(gn):
+            self.logger.critical(f"STABILITY [iter {iter_num}] NaN/Inf detected: grad_norm={gn}")
+            return True
+        return False
+
+    def check_loss_spike(self, loss: float, loss_avg: float, iter_num: int) -> bool:
+        """Return True if loss spike detected (loss > threshold * running avg)."""
+        if loss_avg <= 0:
+            return False
+        ratio = loss / loss_avg
+        if ratio > self.config.loss_spike_threshold:
+            self.logger.warning(
+                f"STABILITY [iter {iter_num}] Loss spike: {loss:.4f} ({ratio:.1f}x running avg {loss_avg:.4f})"
+            )
+            return True
+        return False
+
+    @torch.no_grad()
+    def compute_metrics(self, lr: float) -> dict[str, dict[str, float]]:
+        """Compute per-group grad_norm, weight_norm, and update_ratio."""
+        metrics: dict[str, dict[str, float]] = {}
+        for group, params in self.param_groups.items():
+            grad_sq = 0.0
+            weight_sq = 0.0
+            update_sq = 0.0
+            param_sq = 0.0
+            for _name, param in params:
+                w = param.data
+                weight_sq += w.norm(2).item() ** 2
+                if param.grad is not None:
+                    g = param.grad
+                    grad_sq += g.norm(2).item() ** 2
+                    update_sq += (lr * g).norm(2).item() ** 2
+                    param_sq += w.norm(2).item() ** 2
+            grad_norm = math.sqrt(grad_sq)
+            weight_norm = math.sqrt(weight_sq)
+            update_ratio = math.sqrt(update_sq) / math.sqrt(param_sq) if param_sq > 0 else 0.0
+            metrics[group] = {
+                "grad_norm": grad_norm,
+                "weight_norm": weight_norm,
+                "update_ratio": update_ratio,
+            }
+        return metrics
+
+    def format_summary(self, metrics: dict[str, dict[str, float]]) -> str:
+        """Compact one-liner summary of stability metrics."""
+        # Filter to block groups for min/max
+        block_groups = {k: v for k, v in metrics.items() if k.startswith("block_")}
+        if not block_groups:
+            block_groups = metrics
+        grad_norms = [v["grad_norm"] for v in block_groups.values()]
+        update_ratios = [v["update_ratio"] for v in block_groups.values()]
+        gn_min, gn_max = min(grad_norms), max(grad_norms)
+        ur_min, ur_max = min(update_ratios), max(update_ratios)
+        return (
+            f"  stability: grad_norm [{gn_min:.2e}, {gn_max:.2e}] | "
+            f"update_ratio [{ur_min:.2e}, {ur_max:.2e}]"
+        )
+
+    def get_wandb_metrics(self, metrics: dict[str, dict[str, float]]) -> dict[str, float]:
+        """Flatten metrics into W&B-friendly keys."""
+        flat: dict[str, float] = {}
+        for group, vals in metrics.items():
+            for metric_name, value in vals.items():
+                flat[f"stability/{metric_name}/{group}"] = value
+        return flat
+
+
 @dataclass
 class TrainConfig:
     """Training configuration."""
@@ -182,6 +291,10 @@ class TrainConfig:
     wandb_project: str = "smolllm"
     wandb_run_name: str | None = None
     no_wandb: bool = False
+
+    # stability monitoring
+    loss_spike_threshold: float = 2.0  # warn if loss > threshold * running_avg
+    nan_abort: bool = True  # abort training on NaN/Inf
 
     # profiling
     profile: bool = False
@@ -494,6 +607,11 @@ def train(config: TrainConfig) -> None:
         logger.info(f"  Output directory: {profile_config.output_dir}")
         logger.info("-" * 70)
 
+    # Stability monitor
+    stability_monitor = StabilityMonitor(model, config, logger)
+    logger.info(f"Stability monitor: {len(stability_monitor.param_groups)} param groups "
+                f"({', '.join(sorted(stability_monitor.param_groups))})")
+
     # Training state
     logger.info("")
     logger.info("Starting training...")
@@ -575,6 +693,11 @@ def train(config: TrainConfig) -> None:
                     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 latency.update("clip_grad", t.elapsed)
 
+                # NaN/Inf check (before optimizer step to preserve clean weights)
+                if stability_monitor.check_nan(accum_loss, grad_norm, iter_num) and config.nan_abort:
+                    logger.info(f"Aborting training at iter {iter_num} due to NaN/Inf")
+                    break
+
                 # Optimizer step
                 with latency.timer() as t:
                     if scaler is not None:
@@ -595,6 +718,9 @@ def train(config: TrainConfig) -> None:
 
             # Update running averages
             loss_avg.update(accum_loss)
+
+            # Loss spike check
+            stability_monitor.check_loss_spike(accum_loss, loss_avg.average(), iter_num)
 
             # Logging
             if iter_num % config.log_interval == 0:
@@ -651,6 +777,10 @@ def train(config: TrainConfig) -> None:
                     else:
                         logger.info(f"  gpu: mem {mem_used:.1f}/{mem_total:.1f}GB")
 
+                # Per-layer stability metrics
+                stability_metrics = stability_monitor.compute_metrics(lr)
+                logger.info(stability_monitor.format_summary(stability_metrics))
+
                 # W&B training metrics
                 if wandb is not None:
                     wb_metrics = {
@@ -670,6 +800,7 @@ def train(config: TrainConfig) -> None:
                         if gpu_util is not None:
                             wb_metrics["gpu/utilization"] = gpu_util
                         wb_metrics["gpu/memory_used_gb"] = mem_used
+                    wb_metrics.update(stability_monitor.get_wandb_metrics(stability_metrics))
                     wandb.log(wb_metrics, step=iter_num)
 
             # Evaluation and checkpointing
@@ -891,6 +1022,10 @@ def main():
     parser.add_argument("--profile_active_steps", type=int, default=5, help="Steps to actively profile")
     parser.add_argument("--profile_output_dir", type=str, default="profile_logs", help="Directory for profiler output")
 
+    # Stability monitoring args
+    parser.add_argument("--loss_spike_threshold", type=float, default=2.0, help="Warn if loss > threshold * running avg")
+    parser.add_argument("--nan_abort", action=argparse.BooleanOptionalAction, default=True, help="Abort training on NaN/Inf")
+
     # W&B args
     parser.add_argument("--wandb_project", type=str, default="smolllm", help="W&B project name")
     parser.add_argument("--wandb_run_name", type=str, default=None, help="W&B run name (auto-generated if not set)")
@@ -922,6 +1057,8 @@ def main():
         core_max_per_task=args.core_max_per_task,
         bpb_interval=args.bpb_interval,
         device=args.device,
+        loss_spike_threshold=args.loss_spike_threshold,
+        nan_abort=args.nan_abort,
         profile=args.profile,
         profile_wait_steps=args.profile_wait_steps,
         profile_warmup_steps=args.profile_warmup_steps,

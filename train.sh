@@ -18,6 +18,7 @@ TOTAL_BATCH_SIZE=${TOTAL_BATCH_SIZE:-16384} # total batch size in tokens
 DEVICE_BATCH_SIZE=${DEVICE_BATCH_SIZE:-32} # per-device micro batch size
 CORE_INTERVAL=${CORE_INTERVAL:-500}
 BPB_INTERVAL=${BPB_INTERVAL:-500}
+LOSS_SPIKE_THRESHOLD=${LOSS_SPIKE_THRESHOLD:-2.0}
 
 # Derived values: round base_dim up to nearest multiple of head_dim
 BASE_DIM=$((DEPTH * ASPECT_RATIO))
@@ -33,6 +34,7 @@ echo "Model: depth=$DEPTH, aspect_ratio=$ASPECT_RATIO, head_dim=$HEAD_DIM"
 echo "  -> n_head=$N_HEAD, n_embd=$N_EMBD, max_seq_len=$MAX_SEQ_LEN"
 echo "Training: num_iterations=$NUM_ITERATIONS, total_batch_size=$TOTAL_BATCH_SIZE, device_batch_size=$DEVICE_BATCH_SIZE"
 echo "Eval: core_interval=$CORE_INTERVAL, bpb_interval=$BPB_INTERVAL"
+echo "Stability: loss_spike_threshold=$LOSS_SPIKE_THRESHOLD"
 echo ""
 
 # Step 1: Download dataset
@@ -59,6 +61,7 @@ uv run python -m smolllm.train \
     --total_batch_size "$TOTAL_BATCH_SIZE" \
     --batch_size "$DEVICE_BATCH_SIZE" \
     --core_interval "$CORE_INTERVAL" \
-    --bpb_interval "$BPB_INTERVAL"
+    --bpb_interval "$BPB_INTERVAL" \
+    --loss_spike_threshold "$LOSS_SPIKE_THRESHOLD"
 
 echo "=== Training complete ==="
