@@ -24,8 +24,9 @@ uv run python -m smolllm.eval_tokenizer checkpoints/tokenizer.json --dataset dat
 # Train model (pretraining) - uses default config
 uv run python -m smolllm.train --num_shards 1
 
-# Default config: depth=6, head_dim=64, block_size=512, batch_size=32,
-# total_batch_size=16384 tokens, eval_every=100, sample_every=100, max_iters=5000
+# Default config: depth=6, aspect_ratio=64, head_dim=64, kv_ratio=1,
+# block_size=512, batch_size=32, total_batch_size=16384 tokens,
+# eval_every=100, sample_every=100, max_iters=5000
 
 # Run tests
 uv run pytest tests/ -v
@@ -36,11 +37,21 @@ uv run pytest tests/ -v
 LLaMA-style decoder-only transformer following modern LLM best practices:
 
 - **Positional encoding:** RoPE (rotary positional embeddings)
+- **Attention:** Grouped Query Attention (GQA) with configurable `kv_ratio` (1=MHA, >1=GQA)
 - **Normalization:** Parameterless `F.rms_norm` (no learnable scale/bias)
 - **Activation:** ReLU² (`F.relu(x).square()`) in the MLP
 - **No bias** in any linear layers
 - **No dropout** anywhere
 - **Weight tying** between token embeddings and LM head
+
+### Model dimension derivation
+
+Model dimensions are derived from 4 knobs:
+
+- `n_layer` (depth), `aspect_ratio`, `head_dim`, `kv_ratio`
+- `n_embd = round_up(n_layer * aspect_ratio, head_dim)`
+- `n_head = n_embd // head_dim`
+- `n_kv_head = n_head // kv_ratio`
 
 ## Data
 
