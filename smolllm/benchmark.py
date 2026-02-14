@@ -35,7 +35,7 @@ import torch
 from smolllm.dataloader import create_train_loader, split_shards
 from smolllm.model import GPT, GPTConfig
 from smolllm.tokenizer import TiktokenTokenizer
-from smolllm.train import LatencyTracker, Timer, get_autocast_config, get_gpu_utilization
+from smolllm.train import LatencyTracker, Timer, get_autocast_config, get_gpu_peak_flops, get_gpu_utilization
 
 
 @dataclass
@@ -108,6 +108,8 @@ class BenchmarkMetrics:
     final_loss: float
     loss_stddev: float
     grad_norm_avg: float
+    flops_per_token: int = 0
+    mfu: float | None = None
 
 
 @dataclass
@@ -403,6 +405,13 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
     loss_stddev = float(np.std(losses))
     grad_norm_avg = float(np.mean(grad_norms))
 
+    # MFU computation
+    flops_per_token = model.estimate_flops_per_token()
+    gpu_peak_flops = get_gpu_peak_flops()
+    mfu = None
+    if gpu_peak_flops is not None:
+        mfu = (throughput * flops_per_token) / gpu_peak_flops
+
     # Build result
     metrics = BenchmarkMetrics(
         throughput_tokens_per_sec=throughput,
@@ -413,6 +422,8 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
         final_loss=final_loss,
         loss_stddev=loss_stddev,
         grad_norm_avg=grad_norm_avg,
+        flops_per_token=flops_per_token,
+        mfu=mfu,
     )
 
     result = BenchmarkResult(
@@ -435,6 +446,9 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
         logger.info(f"Peak memory:    {memory['peak_gb']:.2f} GB")
     if gpu_util > 0:
         logger.info(f"GPU util:       {gpu_util:.0f}%")
+    logger.info(f"FLOPs/token:    {flops_per_token:,}")
+    if mfu is not None:
+        logger.info(f"MFU:            {mfu * 100:.1f}%")
     logger.info("")
     logger.info("Timing breakdown (avg per iter):")
     total_ms = timing_breakdown["total"]
@@ -520,6 +534,17 @@ def compare_benchmarks(baseline_path: Path, current_path: Path) -> None:
         print(f"  Baseline: {baseline_gpu:.0f}%")
         print(f"  Current:  {current_gpu:.0f}%")
         print(f"  {indicator} Delta:    {gpu_delta:+.0f}%")
+
+    # MFU comparison
+    baseline_mfu = baseline_metrics.get("mfu")
+    current_mfu = current_metrics.get("mfu")
+    if baseline_mfu is not None and current_mfu is not None:
+        mfu_delta = current_mfu - baseline_mfu
+        indicator = "✓" if mfu_delta > 0 else ("✗" if mfu_delta < 0 else "=")
+        print(f"\nMFU:")
+        print(f"  Baseline: {baseline_mfu * 100:.1f}%")
+        print(f"  Current:  {current_mfu * 100:.1f}%")
+        print(f"  {indicator} Delta:    {mfu_delta * 100:+.1f}pp")
 
     # Loss comparison
     baseline_loss = baseline_metrics["final_loss"]

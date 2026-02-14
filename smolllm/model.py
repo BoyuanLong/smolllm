@@ -201,6 +201,15 @@ class GPT(nn.Module):
         """Return the number of parameters in the model."""
         return sum(p.numel() for p in self.parameters())
 
+    def estimate_flops_per_token(self) -> int:
+        """Estimate FLOPs per token using the PaLM/Chinchilla approximation.
+
+        Uses 6 * (N - N_emb) where N_emb = vocab_size * n_embd (embedding
+        lookup is a gather, not a matmul).
+        """
+        n_emb = self.config.vocab_size * self.config.n_embd
+        return 6 * (self.get_num_params() - n_emb)
+
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
             s = math.sqrt(3) / math.sqrt(self.config.n_embd)

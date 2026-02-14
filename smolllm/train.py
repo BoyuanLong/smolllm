@@ -509,6 +509,50 @@ def get_gpu_utilization() -> tuple[float, float, float, float] | None:
     return None, allocated, reserved, 0.0
 
 
+# Peak BF16 TFLOPS for common GPUs (tensor core / matrix engine throughput)
+GPU_PEAK_TFLOPS: dict[str, float] = {
+    "A100": 312.0,
+    "A10G": 70.0,
+    "H100": 989.0,
+    "H200": 989.0,
+    "H800": 989.0,
+    "RTX 3090": 71.0,
+    "RTX 4090": 165.2,
+    "RTX 4080": 97.5,
+    "RTX 3080": 45.2,
+    "RTX A6000": 155.0,
+    "L4": 120.0,
+    "L40": 181.0,
+    "L40S": 366.0,
+    "T4": 65.0,
+    "V100": 125.0,
+}
+
+
+def get_gpu_peak_flops() -> float | None:
+    """Return peak BF16 FLOPS for the current GPU, or None if unknown.
+
+    Uses longest-substring matching against GPU_PEAK_TFLOPS keys.
+    """
+    if not torch.cuda.is_available():
+        return None
+
+    device_name = torch.cuda.get_device_name()
+
+    # Find the key whose name is the longest substring of the device name
+    best_key = None
+    best_len = 0
+    for key in GPU_PEAK_TFLOPS:
+        if key in device_name and len(key) > best_len:
+            best_key = key
+            best_len = len(key)
+
+    if best_key is None:
+        return None
+
+    return GPU_PEAK_TFLOPS[best_key] * 1e12  # Convert TFLOPS to FLOPS
+
+
 def train(config: TrainConfig) -> None:
     """Main training loop."""
     # Setup checkpoint directory and logging
@@ -613,6 +657,15 @@ def train(config: TrainConfig) -> None:
     logger.info(f"  -> n_embd: {config.n_embd}, Q heads: {config.n_head}{kv_info}")
     logger.info(f"  Block size: {config.block_size}, Vocab size: {vocab_size:,}")
     logger.info(f"  Parameters: {model.get_num_params():,} ({model.get_num_params() / 1e6:.2f}M)")
+
+    # MFU setup
+    flops_per_token = model.estimate_flops_per_token()
+    gpu_peak_flops = get_gpu_peak_flops()
+    logger.info(f"  FLOPs/token: {flops_per_token:,}")
+    if gpu_peak_flops is not None:
+        logger.info(f"  GPU peak FLOPS: {gpu_peak_flops:.2e} ({torch.cuda.get_device_name()})")
+    else:
+        logger.info("  GPU peak FLOPS: unknown (MFU will not be reported)")
     logger.info("-" * 70)
 
     # Initialize W&B
@@ -723,6 +776,7 @@ def train(config: TrainConfig) -> None:
     # Running averages
     loss_avg = RunningAverage(window_size=100)
     tokens_per_sec_avg = RunningAverage(window_size=100)
+    mfu_avg = RunningAverage(window_size=100)
 
     # Latency tracking (sync GPU for accurate timing)
     latency = LatencyTracker(window_size=100, device=device)
@@ -839,14 +893,22 @@ def train(config: TrainConfig) -> None:
                 else:
                     eta = 0
 
+                # Compute MFU
+                mfu = None
+                if gpu_peak_flops is not None:
+                    mfu = (tokens_per_sec * flops_per_token) / gpu_peak_flops
+                    mfu_avg.update(mfu)
+
                 # Build log message
                 msg = (
                     f"iter {iter_num:5d}/{config.max_iters} ({progress:5.1f}%) | "
                     f"loss {accum_loss:.4f} (avg {loss_avg.average():.4f}) | "
                     f"grad {grad_norm:.2f} | lr {lr:.2e} | "
                     f"{tokens_per_sec:,.0f} tok/s | "
-                    f"elapsed {format_time(elapsed)} | ETA {format_time(eta)}"
                 )
+                if mfu is not None:
+                    msg += f"MFU {mfu * 100:.1f}% | "
+                msg += f"elapsed {format_time(elapsed)} | ETA {format_time(eta)}"
                 logger.info(msg)
 
                 # Log detailed timing breakdown
@@ -893,6 +955,9 @@ def train(config: TrainConfig) -> None:
                         "perf/backward_ms": timing["backward"],
                         "perf/total_ms": total_ms,
                     }
+                    wb_metrics["train/flops"] = tokens_per_sec * flops_per_token
+                    if mfu is not None:
+                        wb_metrics["train/mfu"] = mfu
                     if gpu_info:
                         gpu_util, mem_used, mem_total, mem_util = gpu_info
                         if gpu_util is not None:
@@ -1046,6 +1111,8 @@ def train(config: TrainConfig) -> None:
     logger.info(f"  Final train loss: {loss_avg.average():.4f}")
     logger.info(f"  Best eval loss:   {best_loss:.4f}")
     logger.info(f"  Avg throughput:   {tokens_per_sec_avg.average():,.0f} tokens/sec")
+    if mfu_avg.values:
+        logger.info(f"  Avg MFU:          {mfu_avg.average() * 100:.1f}%")
     total_tokens_processed = config.tokens_per_batch * grad_accum_steps * config.max_iters
     logger.info(f"  Tokens processed: {total_tokens_processed:,}")
     logger.info("")

@@ -39,6 +39,7 @@ from smolllm.train import (
     generate_sample,
     get_autocast_config,
     get_gpu_memory_info,
+    get_gpu_peak_flops,
     get_gpu_utilization,
     setup_logging,
 )
@@ -256,6 +257,15 @@ def mid_train(config: MidTrainConfig) -> None:
     logger.info(f"  Heads: {model_config.n_head}")
     logger.info(f"  Block size: {model_config.block_size}")
     logger.info(f"  Parameters: {model.get_num_params():,} ({model.get_num_params() / 1e6:.2f}M)")
+
+    # MFU setup
+    flops_per_token = model.estimate_flops_per_token()
+    gpu_peak_flops = get_gpu_peak_flops()
+    logger.info(f"  FLOPs/token: {flops_per_token:,}")
+    if gpu_peak_flops is not None:
+        logger.info(f"  GPU peak FLOPS: {gpu_peak_flops:.2e} ({torch.cuda.get_device_name()})")
+    else:
+        logger.info("  GPU peak FLOPS: unknown (MFU will not be reported)")
     logger.info("-" * 70)
 
     # Create SFT datasets
@@ -361,6 +371,7 @@ def mid_train(config: MidTrainConfig) -> None:
     # Running averages
     loss_avg = RunningAverage(window_size=100)
     tokens_per_sec_avg = RunningAverage(window_size=100)
+    mfu_avg = RunningAverage(window_size=100)
 
     # Gradient accumulation setup
     grad_accum_steps = config.gradient_accumulation_steps
@@ -426,6 +437,12 @@ def mid_train(config: MidTrainConfig) -> None:
             tokens_per_sec = tokens_per_iter * config.log_interval / dt if dt > 0 else 0
             tokens_per_sec_avg.update(tokens_per_sec)
 
+            # Compute MFU
+            mfu = None
+            if gpu_peak_flops is not None:
+                mfu = (tokens_per_sec * flops_per_token) / gpu_peak_flops
+                mfu_avg.update(mfu)
+
             progress = (iter_num + 1) / config.max_iters * 100
             elapsed = iter_end - train_start
             eta = elapsed / max(1, iter_num) * (config.max_iters - iter_num) if iter_num > 0 else 0
@@ -435,8 +452,10 @@ def mid_train(config: MidTrainConfig) -> None:
                 f"loss {accum_loss:.4f} (avg {loss_avg.average():.4f}) | "
                 f"grad {grad_norm:.2f} | lr {lr:.2e} | "
                 f"{tokens_per_sec:,.0f} tok/s | "
-                f"elapsed {format_time(elapsed)} | ETA {format_time(eta)}"
             )
+            if mfu is not None:
+                msg += f"MFU {mfu * 100:.1f}% | "
+            msg += f"elapsed {format_time(elapsed)} | ETA {format_time(eta)}"
             logger.info(msg)
 
             # GPU info
@@ -459,6 +478,9 @@ def mid_train(config: MidTrainConfig) -> None:
                     "train/grad_norm": grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm,
                     "train/tokens_per_sec": tokens_per_sec,
                 }
+                wb_metrics["train/flops"] = tokens_per_sec * flops_per_token
+                if mfu is not None:
+                    wb_metrics["train/mfu"] = mfu
                 if gpu_info:
                     gpu_util, mem_used, mem_total, mem_util = gpu_info
                     if gpu_util is not None:
@@ -548,6 +570,8 @@ def mid_train(config: MidTrainConfig) -> None:
     logger.info(f"  Final train loss: {loss_avg.average():.4f}")
     logger.info(f"  Best eval loss:   {best_loss:.4f}")
     logger.info(f"  Avg throughput:   {tokens_per_sec_avg.average():,.0f} tokens/sec")
+    if mfu_avg.values:
+        logger.info(f"  Avg MFU:          {mfu_avg.average() * 100:.1f}%")
     logger.info("")
     logger.info(f"  Checkpoints:      {checkpoint_dir}")
     logger.info(f"    - best_sft_model.pt")
