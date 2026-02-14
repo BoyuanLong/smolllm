@@ -257,8 +257,6 @@ class TrainConfig:
     n_layer: int = 6  # depth
     n_head: int = 6
     n_embd: int = 384  # head_dim (64) * n_head (6)
-    dropout: float = 0.0  # no dropout for pretraining
-
     # training
     batch_size: int = 32  # device batch size
     total_batch_size: int = 16384  # total batch size in tokens (for gradient accumulation)
@@ -518,7 +516,6 @@ def train(config: TrainConfig) -> None:
         n_layer=config.n_layer,
         n_head=config.n_head,
         n_embd=config.n_embd,
-        dropout=config.dropout,
     )
     model = GPT(model_config).to(device)
 
@@ -989,8 +986,6 @@ def main():
     parser.add_argument("--n_layer", type=int, default=6, help="Number of transformer layers (depth)")
     parser.add_argument("--n_head", type=int, default=6, help="Number of attention heads")
     parser.add_argument("--n_embd", type=int, default=384, help="Embedding dimension (head_dim * n_head)")
-    parser.add_argument("--dropout", type=float, default=0.0, help="Dropout rate (0 for pretraining)")
-
     # Training args
     parser.add_argument("--batch_size", type=int, default=32, help="Device batch size")
     parser.add_argument("--total_batch_size", type=int, default=16384, help="Total batch size in tokens (for gradient accumulation)")
@@ -1041,7 +1036,6 @@ def main():
         n_layer=args.n_layer,
         n_head=args.n_head,
         n_embd=args.n_embd,
-        dropout=args.dropout,
         batch_size=args.batch_size,
         total_batch_size=args.total_batch_size,
         learning_rate=args.learning_rate,

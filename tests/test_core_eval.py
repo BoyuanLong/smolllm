@@ -29,7 +29,6 @@ def small_model():
         n_layer=2,
         n_head=2,
         n_embd=32,
-        dropout=0.0,
     )
     torch.manual_seed(42)
     model = GPT(config)

@@ -22,7 +22,6 @@ def small_model():
         n_layer=2,
         n_head=2,
         n_embd=64,
-        dropout=0.0,
     )
     model = GPT(config)
     model.train()

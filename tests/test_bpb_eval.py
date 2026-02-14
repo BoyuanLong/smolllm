@@ -41,7 +41,6 @@ def small_model():
         n_layer=2,
         n_head=2,
         n_embd=32,
-        dropout=0.0,
     )
     model = GPT(config)
     return model
@@ -211,8 +210,7 @@ class TestBpbFormula:
             n_layer=2,
             n_head=2,
             n_embd=32,
-            dropout=0.0,
-        )
+            )
 
         torch.manual_seed(42)
         model1 = GPT(config)
