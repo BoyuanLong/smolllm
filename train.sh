@@ -21,18 +21,12 @@ CORE_INTERVAL=${CORE_INTERVAL:-500}
 BPB_INTERVAL=${BPB_INTERVAL:-500}
 LOSS_SPIKE_THRESHOLD=${LOSS_SPIKE_THRESHOLD:-2.0}
 
-# Derived values: round base_dim up to nearest multiple of head_dim
-BASE_DIM=$((DEPTH * ASPECT_RATIO))
-N_EMBD=$(( ((BASE_DIM + HEAD_DIM - 1) / HEAD_DIM) * HEAD_DIM ))
-N_HEAD=$((N_EMBD / HEAD_DIM))
-
 echo "=== SmolLLM Training Pipeline ==="
 echo "NUM_SHARDS: $NUM_SHARDS"
 echo "VOCAB_SIZE: $VOCAB_SIZE"
 echo "SKIP_TOKENIZER: $SKIP_TOKENIZER"
 echo ""
-echo "Model: depth=$DEPTH, aspect_ratio=$ASPECT_RATIO, head_dim=$HEAD_DIM"
-echo "  -> n_head=$N_HEAD, n_kv_head=${N_KV_HEAD:-$N_HEAD} (${N_KV_HEAD:+GQA}${N_KV_HEAD:-MHA}), n_embd=$N_EMBD, max_seq_len=$MAX_SEQ_LEN"
+echo "Model: depth=$DEPTH, aspect_ratio=$ASPECT_RATIO, head_dim=$HEAD_DIM, max_seq_len=$MAX_SEQ_LEN"
 echo "Training: num_iterations=$NUM_ITERATIONS, total_batch_size=$TOTAL_BATCH_SIZE, device_batch_size=$DEVICE_BATCH_SIZE"
 echo "Eval: core_interval=$CORE_INTERVAL, bpb_interval=$BPB_INTERVAL"
 echo "Stability: loss_spike_threshold=$LOSS_SPIKE_THRESHOLD"
@@ -55,8 +49,8 @@ echo "=== Step 3: Training model ==="
 uv run python -m smolllm.train \
     --num_shards "$NUM_SHARDS" \
     --n_layer "$DEPTH" \
-    --n_head "$N_HEAD" \
-    --n_embd "$N_EMBD" \
+    --aspect_ratio "$ASPECT_RATIO" \
+    --head_dim "$HEAD_DIM" \
     --block_size "$MAX_SEQ_LEN" \
     --max_iters "$NUM_ITERATIONS" \
     --total_batch_size "$TOTAL_BATCH_SIZE" \

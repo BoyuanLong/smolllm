@@ -255,9 +255,9 @@ class TrainConfig:
     # model
     block_size: int = 512  # max sequence length
     n_layer: int = 6  # depth
-    n_head: int = 6
+    aspect_ratio: int = 64  # base_dim = n_layer * aspect_ratio
+    head_dim: int = 64  # dimension per attention head
     n_kv_head: int | None = None  # KV heads for GQA (None = same as n_head, i.e. MHA)
-    n_embd: int = 384  # head_dim (64) * n_head (6)
     # training
     batch_size: int = 32  # device batch size
     total_batch_size: int = 16384  # total batch size in tokens (for gradient accumulation)
@@ -301,6 +301,17 @@ class TrainConfig:
     profile_warmup_steps: int = 3
     profile_active_steps: int = 5
     profile_output_dir: str = "profile_logs"
+
+    @property
+    def n_embd(self) -> int:
+        """Embedding dimension, derived from n_layer * aspect_ratio rounded up to head_dim."""
+        base_dim = self.n_layer * self.aspect_ratio
+        return ((base_dim + self.head_dim - 1) // self.head_dim) * self.head_dim
+
+    @property
+    def n_head(self) -> int:
+        """Number of query heads, derived from n_embd // head_dim."""
+        return self.n_embd // self.head_dim
 
     @property
     def tokens_per_batch(self) -> int:
@@ -530,7 +541,8 @@ def train(config: TrainConfig) -> None:
     logger.info("-" * 70)
     logger.info("Model configuration:")
     kv_head_info = f", KV heads: {config.n_kv_head}" if config.n_kv_head is not None else ""
-    logger.info(f"  Layers: {config.n_layer}, Heads: {config.n_head}{kv_head_info}, Embed dim: {config.n_embd}")
+    logger.info(f"  Depth: {config.n_layer}, Aspect ratio: {config.aspect_ratio}, Head dim: {config.head_dim}")
+    logger.info(f"  -> n_embd: {config.n_embd}, Q heads: {config.n_head}{kv_head_info}")
     logger.info(f"  Block size: {config.block_size}, Vocab size: {vocab_size:,}")
     logger.info(f"  Parameters: {model.get_num_params():,} ({model.get_num_params() / 1e6:.2f}M)")
     logger.info("-" * 70)
@@ -987,8 +999,8 @@ def main():
     # Model args
     parser.add_argument("--block_size", type=int, default=512, help="Context length (max sequence length)")
     parser.add_argument("--n_layer", type=int, default=6, help="Number of transformer layers (depth)")
-    parser.add_argument("--n_head", type=int, default=6, help="Number of attention heads")
-    parser.add_argument("--n_embd", type=int, default=384, help="Embedding dimension (head_dim * n_head)")
+    parser.add_argument("--aspect_ratio", type=int, default=64, help="Aspect ratio (base_dim = n_layer * aspect_ratio)")
+    parser.add_argument("--head_dim", type=int, default=64, help="Dimension per attention head")
     parser.add_argument("--n_kv_head", type=int, default=None, help="Number of KV heads for GQA (default: same as n_head)")
     # Training args
     parser.add_argument("--batch_size", type=int, default=32, help="Device batch size")
@@ -1038,9 +1050,9 @@ def main():
         num_shards=args.num_shards,
         block_size=args.block_size,
         n_layer=args.n_layer,
-        n_head=args.n_head,
+        aspect_ratio=args.aspect_ratio,
+        head_dim=args.head_dim,
         n_kv_head=args.n_kv_head,
-        n_embd=args.n_embd,
         batch_size=args.batch_size,
         total_batch_size=args.total_batch_size,
         learning_rate=args.learning_rate,
