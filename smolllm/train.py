@@ -303,6 +303,12 @@ class TrainConfig:
     profile_active_steps: int = 5
     profile_output_dir: str = "profile_logs"
 
+    # optimization flags
+    cudnn_benchmark: bool = False  # Enable cudnn.benchmark for algorithm autotuning
+    tf32_matmul: bool = False  # Enable TF32 matmul precision (Ampere+ GPUs)
+    use_fused_adamw: bool = False  # Use fused AdamW optimizer (CUDA only)
+    torch_compile_mode: str = "default"  # torch.compile mode: "default", "reduce-overhead", "max-autotune"
+
     @property
     def n_embd(self) -> int:
         """Embedding dimension, derived from n_layer * aspect_ratio rounded up to head_dim."""
@@ -519,6 +525,19 @@ def train(config: TrainConfig) -> None:
         device = torch.device(config.device)
     logger.info(f"Device: {device}")
 
+    # Apply optimization flags
+    if config.cudnn_benchmark:
+        torch.backends.cudnn.benchmark = True
+        logger.info("Enabled cudnn.benchmark for optimal algorithm selection")
+
+    if config.tf32_matmul:
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            logger.info("Enabled TF32 matmul precision")
+        else:
+            logger.warning("TF32 matmul only available on CUDA devices, ignoring flag")
+
     # Mixed precision setup
     amp_dtype, use_scaler, device_type = get_autocast_config(device)
     scaler = torch.amp.GradScaler(device_type) if use_scaler else None
@@ -549,8 +568,9 @@ def train(config: TrainConfig) -> None:
 
     # Compile model
     torch.set_float32_matmul_precision("high")
-    logger.info("Compiling model with torch.compile...")
-    model = torch.compile(model)
+    compile_mode = config.torch_compile_mode if config.torch_compile_mode != "default" else None
+    logger.info(f"Compiling model with torch.compile (mode={compile_mode or 'default'})...")
+    model = torch.compile(model, mode=compile_mode)
 
     # Resolve max_iters from Chinchilla scaling if not explicitly set
     num_params = model.get_num_params()
@@ -620,13 +640,19 @@ def train(config: TrainConfig) -> None:
             else:
                 no_decay_params.append(param)
 
-    logger.info(f"Optimizer: AdamW with {len(decay_params)} decay params, {len(no_decay_params)} no-decay params")
+    # Use fused AdamW if requested (CUDA only)
+    use_fused = config.use_fused_adamw and device.type == "cuda"
+    optimizer_type = "fused AdamW" if use_fused else "AdamW"
+    logger.info(f"Optimizer: {optimizer_type} with {len(decay_params)} decay params, {len(no_decay_params)} no-decay params")
 
     optim_groups = [
         {"params": decay_params, "weight_decay": config.weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
-    optimizer = torch.optim.AdamW(optim_groups, lr=config.learning_rate, betas=(0.9, 0.95))
+    optimizer = torch.optim.AdamW(optim_groups, lr=config.learning_rate, betas=(0.9, 0.95), fused=use_fused)
+
+    if config.use_fused_adamw and device.type != "cuda":
+        logger.warning("Fused AdamW only available on CUDA devices, using standard AdamW")
 
     # Save config
     with open(checkpoint_dir / "train_config.json", "w") as f:
@@ -1056,6 +1082,15 @@ def main():
 
     # Device
     parser.add_argument("--device", type=str, default="auto", help="Device (auto, cpu, cuda, mps)")
+
+    # Optimization args
+    parser.add_argument("--cudnn-benchmark", action="store_true", help="Enable cudnn.benchmark for algorithm autotuning")
+    parser.add_argument("--tf32-matmul", action="store_true", help="Enable TF32 matmul precision (Ampere+ GPUs)")
+    parser.add_argument("--use-fused-adamw", action="store_true", help="Use fused AdamW optimizer (CUDA only)")
+    parser.add_argument("--torch-compile-mode", type=str, default="default",
+                        choices=["default", "reduce-overhead", "max-autotune"],
+                        help="torch.compile mode (default: default)")
+
     # Profiling args
     parser.add_argument("--profile", action="store_true", help="Enable PyTorch profiler")
     parser.add_argument("--profile_wait_steps", type=int, default=5, help="Steps to wait before profiling starts")
@@ -1099,6 +1134,10 @@ def main():
         core_max_per_task=args.core_max_per_task,
         bpb_interval=args.bpb_interval,
         device=args.device,
+        cudnn_benchmark=args.cudnn_benchmark,
+        tf32_matmul=args.tf32_matmul,
+        use_fused_adamw=args.use_fused_adamw,
+        torch_compile_mode=args.torch_compile_mode,
         loss_spike_threshold=args.loss_spike_threshold,
         nan_abort=args.nan_abort,
         profile=args.profile,
