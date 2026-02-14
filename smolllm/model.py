@@ -111,18 +111,17 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    """Transformer block: layernorm -> attention -> layernorm -> mlp."""
+    """Transformer block: rms_norm -> attention -> rms_norm -> mlp."""
 
     def __init__(self, config: GPTConfig):
         super().__init__()
-        self.ln_1 = nn.LayerNorm(config.n_embd, bias=False)
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = nn.LayerNorm(config.n_embd, bias=False)
         self.mlp = MLP(config)
+        self.norm_shape = (config.n_embd,)
 
     def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x), rope_cos, rope_sin)
-        x = x + self.mlp(self.ln_2(x))
+        x = x + self.attn(F.rms_norm(x, self.norm_shape), rope_cos, rope_sin)
+        x = x + self.mlp(F.rms_norm(x, self.norm_shape))
         return x
 
 
@@ -138,9 +137,9 @@ class GPT(nn.Module):
             dict(
                 wte=nn.Embedding(config.vocab_size, config.n_embd),
                 h=nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
-                ln_f=nn.LayerNorm(config.n_embd, bias=False),
             )
         )
+        self.norm_shape = (config.n_embd,)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
         # RoPE cos/sin buffers (not learned parameters)
@@ -195,8 +194,8 @@ class GPT(nn.Module):
         for block in self.transformer.h:
             x = block(x, rope_cos, rope_sin)
 
-        # Final layer norm
-        x = self.transformer.ln_f(x)
+        # Final RMS norm
+        x = F.rms_norm(x, self.norm_shape)
 
         # LM head and loss
         if targets is not None:

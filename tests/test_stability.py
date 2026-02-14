@@ -51,9 +51,9 @@ class TestParamGroups:
         """Should have an embedding group."""
         assert "embedding" in monitor.param_groups
 
-    def test_has_ln_f_group(self, monitor):
-        """Should have a ln_f group."""
-        assert "ln_f" in monitor.param_groups
+    def test_no_ln_f_group(self, monitor):
+        """ln_f uses F.rms_norm with no learnable params, so no ln_f group."""
+        assert "ln_f" not in monitor.param_groups
 
     def test_all_params_assigned(self, small_model, monitor):
         """Every trainable param should be in exactly one group."""

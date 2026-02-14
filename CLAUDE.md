@@ -31,6 +31,10 @@ uv run python -m smolllm.train --num_shards 1
 uv run pytest tests/ -v
 ```
 
+## Model Architecture
+
+LLaMA-style decoder-only transformer with RoPE. No bias terms in any linear layers or layer norms, and no dropout anywhere — following modern LLM best practices for pretraining.
+
 ## Data
 
 Uses the `karpathy/fineweb-edu-100b-shuffle` dataset from Hugging Face. Data is downloaded to `data/` directory as parquet files.
