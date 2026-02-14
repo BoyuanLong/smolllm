@@ -30,6 +30,33 @@ uv run python -m smolllm.train --num_shards 1
 
 # Run tests
 uv run pytest tests/ -v
+
+# Benchmark training performance (for optimization)
+uv run python -m smolllm.benchmark --output baseline.json
+
+# Compare benchmark results
+uv run python -m smolllm.benchmark --compare baseline.json optimized.json
+
+# Train with optimization flags
+uv run python -m smolllm.train --cudnn-benchmark --tf32-matmul --use-fused-adamw
+```
+
+## Performance Optimization
+
+For iterative training speed optimization, see **[docs/OPTIMIZATION_WORKFLOW.md](docs/OPTIMIZATION_WORKFLOW.md)**.
+
+Key tools:
+- `smolllm/benchmark.py` - Quick (2-5 min) reproducible performance measurements
+- Optimization flags in `train.py`: `--cudnn-benchmark`, `--tf32-matmul`, `--use-fused-adamw`, `--torch-compile-mode`
+
+Typical workflow:
+1. Run baseline: `uv run python -m smolllm.benchmark --output baseline.json`
+2. Test optimization: `uv run python -m smolllm.benchmark --cudnn-benchmark --output optimized.json`
+3. Compare: `uv run python -m smolllm.benchmark --compare baseline.json optimized.json`
+4. Validate: `uv run pytest tests/ -v && uv run python -m smolllm.train --max_iters 500`
+5. Commit if improvement ≥ 2%, revert otherwise
+
+See the workflow guide for detailed optimization opportunities and best practices.
 ```
 
 ## Model Architecture
