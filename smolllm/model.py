@@ -8,6 +8,13 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+try:
+    from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+    FLEX_ATTENTION_AVAILABLE = True
+except ImportError:
+    FLEX_ATTENTION_AVAILABLE = False
 
 
 def precompute_rope_freqs(
@@ -57,6 +64,9 @@ class GPTConfig:
     n_head: int = 6
     n_kv_head: int | None = None  # KV heads for GQA (None = same as n_head, i.e. MHA)
     n_embd: int = 384
+    activation_checkpointing: bool = False
+    use_flex_attention: bool = False
+    use_triton_kernels: bool = False
 
 
 class CausalSelfAttention(nn.Module):
@@ -72,6 +82,8 @@ class CausalSelfAttention(nn.Module):
         self.n_rep = self.n_head // self.n_kv_head
         self.head_dim = config.n_embd // config.n_head
         self.n_embd = config.n_embd
+        self.use_flex_attention = config.use_flex_attention
+        self.use_triton_kernels = config.use_triton_kernels
 
         # Fused QKV projection (single matmul instead of 3 separate)
         self.q_dim = config.n_embd
@@ -90,15 +102,25 @@ class CausalSelfAttention(nn.Module):
         v = qkv[..., self.q_dim + self.kv_dim:].view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
 
         # apply rotary positional embeddings to Q and K
-        q, k = apply_rotary_emb(q, k, rope_cos, rope_sin)
+        if self.use_triton_kernels:
+            from smolllm.triton_kernels import fused_apply_rotary_emb
+            q, k = fused_apply_rotary_emb(q, k, rope_cos, rope_sin)
+        else:
+            q, k = apply_rotary_emb(q, k, rope_cos, rope_sin)
 
         # expand KV heads to match Q heads for GQA
         if self.n_rep > 1:
             k = k.unsqueeze(2).expand(B, self.n_kv_head, self.n_rep, T, self.head_dim).reshape(B, self.n_head, T, self.head_dim)
             v = v.unsqueeze(2).expand(B, self.n_kv_head, self.n_rep, T, self.head_dim).reshape(B, self.n_head, T, self.head_dim)
 
-        # causal self-attention via flash attention
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        # causal self-attention
+        if self.use_flex_attention and FLEX_ATTENTION_AVAILABLE:
+            def causal_mask(b, h, q_idx, kv_idx):
+                return q_idx >= kv_idx
+            block_mask = create_block_mask(causal_mask, B=B, H=None, Q_LEN=T, KV_LEN=T, device=x.device)
+            y = flex_attention(q, k, v, block_mask=block_mask)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
 
         # reassemble all head outputs
         y = y.transpose(1, 2).contiguous().view(B, T, C)
@@ -142,6 +164,7 @@ class GPT(nn.Module):
     def __init__(self, config: GPTConfig):
         super().__init__()
         self.config = config
+        self.activation_checkpointing = config.activation_checkpointing
 
         head_dim = config.n_embd // config.n_head
         self.transformer = nn.ModuleDict(
@@ -203,7 +226,10 @@ class GPT(nn.Module):
 
         # Transformer blocks
         for block in self.transformer.h:
-            x = block(x, rope_cos, rope_sin)
+            if self.activation_checkpointing:
+                x = torch_checkpoint(block, x, rope_cos, rope_sin, use_reentrant=False)
+            else:
+                x = block(x, rope_cos, rope_sin)
 
         # Final RMS norm
         x = F.rms_norm(x, self.norm_shape)

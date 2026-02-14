@@ -313,6 +313,10 @@ class TrainConfig:
     tf32_matmul: bool = False  # Enable TF32 matmul precision (Ampere+ GPUs)
     use_fused_adamw: bool = False  # Use fused AdamW optimizer (CUDA only)
     torch_compile_mode: str = "default"  # torch.compile mode: "default", "reduce-overhead", "max-autotune"
+    activation_checkpointing: bool = False  # Gradient checkpointing to reduce memory
+    use_8bit_adamw: bool = False  # Use 8-bit AdamW optimizer (CUDA only, requires bitsandbytes)
+    use_flex_attention: bool = False  # Use FlexAttention instead of SDPA
+    use_triton_kernels: bool = False  # Use Triton fused kernels (RoPE)
 
     @property
     def n_embd(self) -> int:
@@ -534,6 +538,13 @@ def train(config: TrainConfig) -> None:
         else:
             logger.warning("TF32 matmul only available on CUDA devices, ignoring flag")
 
+    if config.activation_checkpointing:
+        logger.info("Enabled activation checkpointing (gradient checkpointing)")
+    if config.use_flex_attention:
+        logger.info("Enabled FlexAttention for causal attention")
+    if config.use_triton_kernels:
+        logger.info("Enabled Triton fused kernels (RoPE)")
+
     # Mixed precision setup
     amp_dtype, use_scaler, device_type = get_autocast_config(device)
     scaler = torch.amp.GradScaler(device_type) if use_scaler else None
@@ -559,6 +570,9 @@ def train(config: TrainConfig) -> None:
         n_head=config.n_head,
         n_kv_head=config.n_kv_head,
         n_embd=config.n_embd,
+        activation_checkpointing=config.activation_checkpointing,
+        use_flex_attention=config.use_flex_attention,
+        use_triton_kernels=config.use_triton_kernels,
     )
     model = GPT(model_config).to(device)
 
@@ -636,19 +650,31 @@ def train(config: TrainConfig) -> None:
             else:
                 no_decay_params.append(param)
 
-    # Use fused AdamW if requested (CUDA only)
-    use_fused = config.use_fused_adamw and device.type == "cuda"
-    optimizer_type = "fused AdamW" if use_fused else "AdamW"
-    logger.info(f"Optimizer: {optimizer_type} with {len(decay_params)} decay params, {len(no_decay_params)} no-decay params")
-
     optim_groups = [
         {"params": decay_params, "weight_decay": config.weight_decay},
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
-    optimizer = torch.optim.AdamW(optim_groups, lr=config.learning_rate, betas=(0.9, 0.95), fused=use_fused)
 
-    if config.use_fused_adamw and device.type != "cuda":
-        logger.warning("Fused AdamW only available on CUDA devices, using standard AdamW")
+    # Optimizer selection: 8-bit > fused > standard
+    if config.use_8bit_adamw and config.use_fused_adamw:
+        logger.warning("Both use_8bit_adamw and use_fused_adamw set; using 8-bit AdamW")
+
+    if config.use_8bit_adamw and device.type == "cuda":
+        import bitsandbytes as bnb
+        optimizer = bnb.optim.AdamW8bit(optim_groups, lr=config.learning_rate, betas=(0.9, 0.95))
+        optimizer_type = "8-bit AdamW"
+    elif config.use_8bit_adamw and device.type != "cuda":
+        logger.warning("8-bit AdamW only available on CUDA devices, using standard AdamW")
+        optimizer = torch.optim.AdamW(optim_groups, lr=config.learning_rate, betas=(0.9, 0.95))
+        optimizer_type = "AdamW"
+    else:
+        use_fused = config.use_fused_adamw and device.type == "cuda"
+        optimizer = torch.optim.AdamW(optim_groups, lr=config.learning_rate, betas=(0.9, 0.95), fused=use_fused)
+        optimizer_type = "fused AdamW" if use_fused else "AdamW"
+        if config.use_fused_adamw and device.type != "cuda":
+            logger.warning("Fused AdamW only available on CUDA devices, using standard AdamW")
+
+    logger.info(f"Optimizer: {optimizer_type} with {len(decay_params)} decay params, {len(no_decay_params)} no-decay params")
 
     # Save config
     with open(checkpoint_dir / "train_config.json", "w") as f:
@@ -1086,6 +1112,14 @@ def main():
     parser.add_argument("--torch-compile-mode", type=str, default="default",
                         choices=["default", "reduce-overhead", "max-autotune"],
                         help="torch.compile mode (default: default)")
+    parser.add_argument("--activation-checkpointing", action="store_true",
+                        help="Enable activation checkpointing to reduce memory")
+    parser.add_argument("--use-8bit-adamw", action="store_true",
+                        help="Use 8-bit AdamW optimizer (CUDA only, requires bitsandbytes)")
+    parser.add_argument("--use-flex-attention", action="store_true",
+                        help="Use FlexAttention instead of SDPA")
+    parser.add_argument("--use-triton-kernels", action="store_true",
+                        help="Use Triton fused kernels (RoPE)")
 
     # Profiling args
     parser.add_argument("--profile", action="store_true", help="Enable PyTorch profiler")
@@ -1134,6 +1168,10 @@ def main():
         tf32_matmul=args.tf32_matmul,
         use_fused_adamw=args.use_fused_adamw,
         torch_compile_mode=args.torch_compile_mode,
+        activation_checkpointing=args.activation_checkpointing,
+        use_8bit_adamw=args.use_8bit_adamw,
+        use_flex_attention=args.use_flex_attention,
+        use_triton_kernels=args.use_triton_kernels,
         loss_spike_threshold=args.loss_spike_threshold,
         nan_abort=args.nan_abort,
         profile=args.profile,
