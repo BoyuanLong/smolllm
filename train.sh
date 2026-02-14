@@ -44,6 +44,19 @@ else
     echo "=== Step 2: Skipping tokenizer training ==="
 fi
 
+# Verify tokenizer vocab size matches expected
+TOKENIZER_PATH="checkpoints/tokenizer.json"
+if [ ! -f "$TOKENIZER_PATH" ]; then
+    echo "ERROR: Tokenizer not found at $TOKENIZER_PATH" >&2
+    exit 1
+fi
+ACTUAL_VOCAB=$(python3 -c "import json; print(json.load(open('$TOKENIZER_PATH'))['vocab_size'])")
+if [ "$ACTUAL_VOCAB" != "$VOCAB_SIZE" ]; then
+    echo "ERROR: Tokenizer vocab size mismatch: expected $VOCAB_SIZE, got $ACTUAL_VOCAB" >&2
+    echo "  Re-run with SKIP_TOKENIZER=0 to retrain the tokenizer." >&2
+    exit 1
+fi
+
 # Step 3: Train model
 echo "=== Step 3: Training model ==="
 uv run python -m smolllm.train \
