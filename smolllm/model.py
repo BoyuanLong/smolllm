@@ -73,20 +73,21 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = config.n_embd // config.n_head
         self.n_embd = config.n_embd
 
-        # separate Q, K, V projections (K/V may be smaller for GQA)
-        self.q_proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
-        self.k_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        # Fused QKV projection (single matmul instead of 3 separate)
+        self.q_dim = config.n_embd
+        self.kv_dim = self.n_kv_head * self.head_dim
+        self.qkv_proj = nn.Linear(config.n_embd, self.q_dim + 2 * self.kv_dim, bias=False)
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
 
     def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
         B, T, C = x.size()
 
-        # project to Q, K, V
-        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        # project to Q, K, V with single fused matmul
+        qkv = self.qkv_proj(x)
+        q = qkv[..., :self.q_dim].view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = qkv[..., self.q_dim:self.q_dim + self.kv_dim].view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = qkv[..., self.q_dim + self.kv_dim:].view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
 
         # apply rotary positional embeddings to Q and K
         q, k = apply_rotary_emb(q, k, rope_cos, rope_sin)
