@@ -263,7 +263,8 @@ class TrainConfig:
     total_batch_size: int = 16384  # total batch size in tokens (for gradient accumulation)
     learning_rate: float = 3e-4
     weight_decay: float = 0.1
-    max_iters: int = 5000
+    max_iters: int | None = None  # None = auto from data_param_ratio * params
+    data_param_ratio: float = 20.0  # Chinchilla optimal tokens-to-params ratio
     warmup_iters: int = 100
     lr_decay_iters: int | None = None  # None = max_iters
     min_lr: float = 3e-5
@@ -541,6 +542,20 @@ def train(config: TrainConfig) -> None:
     torch.set_float32_matmul_precision("high")
     logger.info("Compiling model with torch.compile...")
     model = torch.compile(model)
+
+    # Resolve max_iters from Chinchilla scaling if not explicitly set
+    num_params = model.get_num_params()
+    if config.max_iters is None:
+        total_tokens = config.data_param_ratio * num_params
+        tokens_per_iter = config.total_batch_size  # total_batch_size is in tokens
+        config.max_iters = int(total_tokens / tokens_per_iter)
+        logger.info("-" * 70)
+        logger.info("Auto-computing max_iters from Chinchilla scaling:")
+        logger.info(f"  Parameters: {num_params:,}")
+        logger.info(f"  Data-param ratio: {config.data_param_ratio}")
+        logger.info(f"  Total tokens: {total_tokens:,.0f} ({total_tokens / 1e9:.2f}B)")
+        logger.info(f"  Tokens per iter: {tokens_per_iter:,}")
+        logger.info(f"  -> max_iters: {config.max_iters:,}")
 
     # Log model info
     logger.info("-" * 70)
@@ -1012,7 +1027,8 @@ def main():
     parser.add_argument("--total_batch_size", type=int, default=16384, help="Total batch size in tokens (for gradient accumulation)")
     parser.add_argument("--learning_rate", type=float, default=3e-4, help="Max learning rate")
     parser.add_argument("--weight_decay", type=float, default=0.1, help="Weight decay")
-    parser.add_argument("--max_iters", type=int, default=5000, help="Total training iterations")
+    parser.add_argument("--max_iters", type=int, default=None, help="Total training iterations (auto from Chinchilla if not set)")
+    parser.add_argument("--data_param_ratio", type=float, default=20.0, help="Chinchilla data-to-param ratio for auto max_iters")
     parser.add_argument("--warmup_iters", type=int, default=100, help="Warmup iterations")
 
     # Logging args
@@ -1063,6 +1079,7 @@ def main():
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         max_iters=args.max_iters,
+        data_param_ratio=args.data_param_ratio,
         warmup_iters=args.warmup_iters,
         log_interval=args.log_interval,
         eval_interval=args.eval_interval,

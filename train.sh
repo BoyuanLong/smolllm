@@ -14,7 +14,7 @@ MAX_SEQ_LEN=${MAX_SEQ_LEN:-512}            # context length (block_size)
 KV_RATIO=${KV_RATIO:-4}                    # Q-to-KV head ratio (1 = MHA, >1 = GQA)
 
 # Training
-NUM_ITERATIONS=${NUM_ITERATIONS:-5000}     # max training iterations
+DATA_PARAM_RATIO=${DATA_PARAM_RATIO:-20}  # Chinchilla data-to-param ratio (auto max_iters)
 TOTAL_BATCH_SIZE=${TOTAL_BATCH_SIZE:-16384} # total batch size in tokens
 DEVICE_BATCH_SIZE=${DEVICE_BATCH_SIZE:-32} # per-device micro batch size
 CORE_INTERVAL=${CORE_INTERVAL:-500}
@@ -27,7 +27,7 @@ echo "VOCAB_SIZE: $VOCAB_SIZE"
 echo "SKIP_TOKENIZER: $SKIP_TOKENIZER"
 echo ""
 echo "Model: depth=$DEPTH, aspect_ratio=$ASPECT_RATIO, head_dim=$HEAD_DIM, max_seq_len=$MAX_SEQ_LEN"
-echo "Training: num_iterations=$NUM_ITERATIONS, total_batch_size=$TOTAL_BATCH_SIZE, device_batch_size=$DEVICE_BATCH_SIZE"
+echo "Training: data_param_ratio=$DATA_PARAM_RATIO, total_batch_size=$TOTAL_BATCH_SIZE, device_batch_size=$DEVICE_BATCH_SIZE"
 echo "Eval: core_interval=$CORE_INTERVAL, bpb_interval=$BPB_INTERVAL"
 echo "Stability: loss_spike_threshold=$LOSS_SPIKE_THRESHOLD"
 echo ""
@@ -65,7 +65,7 @@ uv run python -m smolllm.train \
     --aspect_ratio "$ASPECT_RATIO" \
     --head_dim "$HEAD_DIM" \
     --block_size "$MAX_SEQ_LEN" \
-    --max_iters "$NUM_ITERATIONS" \
+    --data_param_ratio "$DATA_PARAM_RATIO" \
     --total_batch_size "$TOTAL_BATCH_SIZE" \
     --batch_size "$DEVICE_BATCH_SIZE" \
     --core_interval "$CORE_INTERVAL" \

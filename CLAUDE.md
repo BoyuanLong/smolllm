@@ -26,7 +26,7 @@ uv run python -m smolllm.train --num_shards 1
 
 # Default config: depth=6, aspect_ratio=64, head_dim=64, kv_ratio=1,
 # block_size=512, batch_size=32, total_batch_size=16384 tokens,
-# eval_every=100, sample_every=100, max_iters=5000
+# eval_every=100, sample_every=100, data_param_ratio=20 (auto max_iters)
 
 # Run tests
 uv run pytest tests/ -v
