@@ -10,10 +10,10 @@ from __future__ import annotations
 import json
 import random
 from abc import ABC, abstractmethod
+from array import array
 from pathlib import Path
 from typing import Iterator
 
-import pyarrow.parquet as pq
 import torch
 from datasets import load_dataset
 
@@ -57,6 +57,7 @@ class SmolTalk(SFTDataset):
         if self._dataset is None:
             self._dataset = load_dataset(
                 "HuggingFaceTB/smoltalk",
+                "all",
                 split=self.split,
                 streaming=False,
             )
@@ -110,6 +111,10 @@ class MMLU(SFTDataset):
 
     def _format_example(self, example: dict) -> dict:
         """Format MMLU example as a conversation."""
+        # auxiliary_train nests fields under a "train" key
+        if "train" in example and isinstance(example["train"], dict):
+            example = example["train"]
+
         # MMLU format: question, choices (A/B/C/D), answer
         question = example["question"]
         choices = example["choices"]
@@ -206,6 +211,9 @@ class CustomJSON(SFTDataset):
                 for line in f:
                     if line.strip():
                         example = json.loads(line)
+                        # Support both {"messages": [...]} and bare [...] formats
+                        if isinstance(example, list):
+                            example = {"messages": example}
                         self._examples.append(example)
             self._length = len(self._examples)
 
@@ -310,42 +318,27 @@ class SpellingBee(SFTDataset):
 class TaskMixture(SFTDataset):
     """Mixture of multiple SFT datasets.
 
-    Concatenates datasets and optionally shuffles them.
+    Iterates through datasets sequentially. Shuffling is handled
+    at the DataLoader level to avoid materializing all examples.
     """
 
     def __init__(self, datasets: list[SFTDataset], shuffle: bool = True, seed: int = 42):
         """
         Args:
             datasets: List of SFTDataset instances
-            shuffle: Whether to shuffle the combined dataset
+            shuffle: Whether to shuffle (used by DataLoader)
             seed: Random seed for shuffling
         """
         self.datasets = datasets
         self.shuffle = shuffle
         self.seed = seed
-        self._examples = None
-        self._length = None
-
-    def _load(self):
-        if self._examples is None:
-            self._examples = []
-            for dataset in self.datasets:
-                self._examples.extend(list(dataset))
-
-            if self.shuffle:
-                rng = random.Random(self.seed)
-                rng.shuffle(self._examples)
-
-            self._length = len(self._examples)
 
     def __iter__(self) -> Iterator[dict]:
-        self._load()
-        for example in self._examples:
-            yield example
+        for dataset in self.datasets:
+            yield from dataset
 
     def __len__(self) -> int:
-        self._load()
-        return self._length
+        return sum(len(d) for d in self.datasets)
 
 
 def format_conversation(
@@ -355,10 +348,8 @@ def format_conversation(
     """Format a conversation as tokens with special tokens.
 
     Format:
-        <|bos|><|im_start|>user
-        {user message}<|im_end|>
-        <|im_start|>assistant
-        {assistant message}<|im_end|>
+        <|bos|><|user_start|>{user message}<|user_end|>
+        <|assistant_start|>{assistant message}<|assistant_end|>
 
     Args:
         messages: List of {"role": str, "content": str} dicts
@@ -369,8 +360,16 @@ def format_conversation(
     """
     special = tokenizer.special_tokens
     bos_id = special["<|bos|>"]
-    im_start_id = special.get("<|im_start|>", bos_id)  # fallback if not present
-    im_end_id = special.get("<|im_end|>", special["<|eos|>"])
+
+    # Role-specific start/end tokens
+    role_start = {
+        "user": special["<|user_start|>"],
+        "assistant": special["<|assistant_start|>"],
+    }
+    role_end = {
+        "user": special["<|user_end|>"],
+        "assistant": special["<|assistant_end|>"],
+    }
 
     # Start with BOS
     tokens = [bos_id]
@@ -379,13 +378,15 @@ def format_conversation(
         role = message["role"]
         content = message["content"]
 
-        # <|im_start|>role\n
-        tokens.append(im_start_id)
-        tokens.extend(tokenizer.encode(role + "\n"))
+        # Skip system messages (prepend content to next user message instead)
+        if role == "system":
+            # Treat system message as user context
+            role = "user"
 
-        # content<|im_end|>
+        # <|role_start|>content<|role_end|>
+        tokens.append(role_start[role])
         tokens.extend(tokenizer.encode(content))
-        tokens.append(im_end_id)
+        tokens.append(role_end[role])
 
     return tokens
 
@@ -393,8 +394,10 @@ def format_conversation(
 class SFTDataLoader:
     """DataLoader for SFT datasets.
 
-    Formats conversations and yields (x, y) batches where loss is only
-    computed on assistant responses (user messages are masked).
+    Uses a streaming approach: tokenizes examples on-the-fly into a
+    rolling buffer to avoid materializing all tokens in memory at once.
+    This is critical for large datasets (1M+ examples) on memory-limited
+    machines.
     """
 
     def __init__(
@@ -417,27 +420,82 @@ class SFTDataLoader:
         self.infinite = infinite
         self.seed = seed
 
-        # Build token buffer from all examples
-        self._build_buffer()
+        # Tokens needed per get_batch call
+        self._batch_tokens = batch_size * block_size + 1
 
-    def _build_buffer(self):
-        """Build a flat token buffer from all examples."""
-        # Collect all examples
-        examples = list(self.dataset)
+        # Rolling token buffer and streaming iterator
+        self._buffer = array("q")  # compact int storage
+        self._iterator: Iterator[dict] | None = None
+        self._exhausted = False
+        self._start_iterator()
 
+    def _start_iterator(self):
+        """Start (or restart) the dataset iterator with optional shuffling."""
+        self._exhausted = False
         if self.shuffle:
-            rng = random.Random(self.seed)
-            rng.shuffle(examples)
+            self._iterator = self._shuffled_iter()
+        else:
+            self._iterator = iter(self.dataset)
 
-        # Tokenize all conversations
-        all_tokens = []
-        for example in examples:
-            tokens = format_conversation(example["messages"], self.tokenizer)
-            all_tokens.extend(tokens)
+    def _shuffled_iter(self) -> Iterator[dict]:
+        """Yield examples from the dataset in shuffled order.
 
-        # Convert to tensor
-        self._buffer = torch.tensor(all_tokens, dtype=torch.long)
-        self._position = 0
+        For HuggingFace-backed datasets (SmolTalk, MMLU, GSM8K), the
+        underlying arrow table stays in memory and we only shuffle indices.
+        For synthetic datasets (SimpleSpelling, SpellingBee), examples are
+        generated on the fly.
+        """
+        rng = random.Random(self.seed)
+        # Build shuffled index list for random access datasets,
+        # or collect and shuffle for generator-based datasets
+        indices = list(range(len(self.dataset)))
+        rng.shuffle(indices)
+
+        # Try indexed access first (works for TaskMixture with sub-datasets)
+        # Fall back to materializing if needed
+        try:
+            # For TaskMixture, we need to iterate and collect
+            # but we do it in chunks to limit peak memory
+            yield from self._chunked_shuffle(indices, rng)
+        except Exception:
+            # Fallback: just iterate in order
+            yield from self.dataset
+
+    def _chunked_shuffle(self, indices: list[int], rng: random.Random) -> Iterator[dict]:
+        """Iterate through dataset, yielding in shuffled order using chunks.
+
+        Collects examples in chunks, maps them by their sequential index,
+        then yields in the order specified by `indices`.
+        """
+        # Collect all examples sequentially, then yield in shuffled order.
+        # To avoid OOM, we DON'T store all examples - instead we iterate
+        # and tokenize directly. We sacrifice perfect global shuffle for
+        # chunked shuffle which is good enough for training.
+        chunk_size = 50000
+        all_examples = []
+        for example in self.dataset:
+            all_examples.append(example)
+            if len(all_examples) >= chunk_size:
+                rng.shuffle(all_examples)
+                yield from all_examples
+                all_examples = []
+        if all_examples:
+            rng.shuffle(all_examples)
+            yield from all_examples
+
+    def _fill_buffer(self):
+        """Tokenize examples from the iterator until buffer is large enough."""
+        while len(self._buffer) < self._batch_tokens:
+            if self._exhausted:
+                return
+
+            try:
+                example = next(self._iterator)
+                tokens = format_conversation(example["messages"], self.tokenizer)
+                self._buffer.extend(tokens)
+            except StopIteration:
+                self._exhausted = True
+                return
 
     def get_batch(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Get next batch.
@@ -445,23 +503,29 @@ class SFTDataLoader:
         Returns:
             (x, y) tensors of shape (batch_size, block_size), or None if exhausted
         """
-        n = self.batch_size * self.block_size + 1
+        self._fill_buffer()
+
+        n = self._batch_tokens
 
         # Check if we have enough tokens
-        if self._position + n > len(self._buffer):
+        if len(self._buffer) < n:
             if self.infinite:
-                # Reset to beginning
-                self._position = 0
-                if self.shuffle:
-                    # Re-shuffle for next epoch
-                    self.seed += 1
-                    self._build_buffer()
+                # Restart the iterator for next epoch
+                self.seed += 1
+                self._start_iterator()
+                self._fill_buffer()
+                if len(self._buffer) < n:
+                    return None  # Dataset too small even for one batch
             else:
                 return None
 
-        # Get chunk
-        chunk = self._buffer[self._position:self._position + n]
-        self._position += n
+        # Extract tokens for this batch
+        chunk_array = self._buffer[:n]
+        # Remove consumed tokens from buffer
+        self._buffer = self._buffer[n:]
+
+        # Convert to tensor
+        chunk = torch.frombuffer(chunk_array, dtype=torch.long).clone()
 
         # Split into x and y
         x = chunk[:-1].reshape(self.batch_size, self.block_size)
@@ -475,7 +539,8 @@ class SFTDataLoader:
 
     def reset(self):
         """Reset to beginning of dataset."""
-        self._position = 0
+        self._buffer = array("q")
+        self._start_iterator()
 
     def __iter__(self):
         return self

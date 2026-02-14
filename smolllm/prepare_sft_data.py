@@ -54,7 +54,7 @@ def verify_datasets():
         from datasets import load_dataset
 
         datasets_to_check = [
-            ("HuggingFaceTB/smoltalk", "train"),
+            ("HuggingFaceTB/smoltalk", "all"),
             ("cais/mmlu", "auxiliary_train"),
             ("openai/gsm8k", "main"),
         ]

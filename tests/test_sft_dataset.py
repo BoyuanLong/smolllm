@@ -102,13 +102,13 @@ def test_task_mixture():
 def test_format_conversation():
     """Test conversation formatting with special tokens."""
     # Create a minimal tokenizer for testing
-    # We'll mock the special tokens
     class MockTokenizer:
         special_tokens = {
             "<|bos|>": 0,
-            "<|eos|>": 1,
-            "<|im_start|>": 2,
-            "<|im_end|>": 3,
+            "<|user_start|>": 1,
+            "<|user_end|>": 2,
+            "<|assistant_start|>": 3,
+            "<|assistant_end|>": 4,
         }
 
         def encode(self, text: str) -> list[int]:
@@ -127,29 +127,27 @@ def test_format_conversation():
     # Check starts with BOS
     assert tokens[0] == 0  # <|bos|>
 
-    # Check contains im_start and im_end tokens
-    assert 2 in tokens  # <|im_start|>
-    assert 3 in tokens  # <|im_end|>
+    # Check contains role-specific start/end tokens
+    assert 1 in tokens  # <|user_start|>
+    assert 2 in tokens  # <|user_end|>
+    assert 3 in tokens  # <|assistant_start|>
+    assert 4 in tokens  # <|assistant_end|>
 
 
-def test_task_mixture_shuffle():
-    """Test that shuffle produces different orders."""
-    dataset1 = SimpleSpelling(size=20, seed=1)
+def test_task_mixture_iteration():
+    """Test that TaskMixture iterates through all datasets sequentially."""
+    dataset1 = SimpleSpelling(size=10, seed=1)
+    dataset2 = SpellingBee(size=5, seed=2)
 
-    # No shuffle
-    mixture1 = TaskMixture([dataset1], shuffle=False)
-    examples1 = list(mixture1)
+    mixture = TaskMixture([dataset1, dataset2], shuffle=False)
+    examples = list(mixture)
 
-    # With shuffle
-    mixture2 = TaskMixture([dataset1], shuffle=True, seed=42)
-    examples2 = list(mixture2)
+    # Should contain all examples from both datasets
+    assert len(examples) == 15
 
-    # Same length
-    assert len(examples1) == len(examples2) == 20
-
-    # Different order (probabilistically)
-    # Check first few don't match
-    assert examples1[0] != examples2[0] or examples1[1] != examples2[1]
+    # First 10 should be spelling, last 5 should be spelling bee
+    assert "Spell the word" in examples[0]["messages"][0]["content"]
+    assert "How many" in examples[10]["messages"][0]["content"]
 
 
 def test_simple_spelling_deterministic():
