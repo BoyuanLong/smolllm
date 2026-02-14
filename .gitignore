@@ -7,3 +7,7 @@ __pycache__/
 .claude/
 checkpoints/
 profile_logs/
+wandb/
+.idea/
+.vscode/
+.mcp.json
