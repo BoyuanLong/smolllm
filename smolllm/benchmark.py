@@ -69,6 +69,10 @@ class BenchmarkConfig:
     tf32_matmul: bool = False
     use_fused_adamw: bool = False
     torch_compile_mode: str = "default"  # "default", "reduce-overhead", "max-autotune"
+    activation_checkpointing: bool = False
+    use_8bit_adamw: bool = False
+    use_flex_attention: bool = False
+    use_triton_kernels: bool = False
 
     @property
     def n_embd(self) -> int:
@@ -215,6 +219,9 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
         n_head=config.n_head,
         n_kv_head=config.n_kv_head,
         n_embd=config.n_embd,
+        activation_checkpointing=config.activation_checkpointing,
+        use_flex_attention=config.use_flex_attention,
+        use_triton_kernels=config.use_triton_kernels,
     )
     model = GPT(model_config).to(device)
     num_params = model.get_num_params()
@@ -241,13 +248,18 @@ def run_benchmark(config: BenchmarkConfig) -> BenchmarkResult:
         {"params": no_decay_params, "weight_decay": 0.0},
     ]
 
-    # Use fused AdamW if requested (CUDA only)
-    use_fused = config.use_fused_adamw and device.type == "cuda"
-    optimizer = torch.optim.AdamW(optim_groups, lr=3e-4, betas=(0.9, 0.95), fused=use_fused)
-    if use_fused:
-        logger.info("Using fused AdamW optimizer")
+    # Optimizer selection: 8-bit > fused > standard
+    if config.use_8bit_adamw and device.type == "cuda":
+        import bitsandbytes as bnb
+        optimizer = bnb.optim.AdamW8bit(optim_groups, lr=3e-4, betas=(0.9, 0.95))
+        logger.info("Using 8-bit AdamW optimizer")
     else:
-        logger.info("Using standard AdamW optimizer")
+        use_fused = config.use_fused_adamw and device.type == "cuda"
+        optimizer = torch.optim.AdamW(optim_groups, lr=3e-4, betas=(0.9, 0.95), fused=use_fused)
+        if use_fused:
+            logger.info("Using fused AdamW optimizer")
+        else:
+            logger.info("Using standard AdamW optimizer")
 
     # Latency tracking
     latency = LatencyTracker(window_size=config.num_iters, device=device)
@@ -574,6 +586,14 @@ def main() -> None:
     parser.add_argument("--torch-compile-mode", type=str, default="default",
                         choices=["default", "reduce-overhead", "max-autotune"],
                         help="torch.compile mode (default: default)")
+    parser.add_argument("--activation-checkpointing", action="store_true",
+                        help="Enable activation checkpointing")
+    parser.add_argument("--use-8bit-adamw", action="store_true",
+                        help="Use 8-bit AdamW optimizer (CUDA only)")
+    parser.add_argument("--use-flex-attention", action="store_true",
+                        help="Use FlexAttention instead of SDPA")
+    parser.add_argument("--use-triton-kernels", action="store_true",
+                        help="Use Triton fused kernels (RoPE)")
 
     # Paths
     parser.add_argument("--data-dir", type=str, default="data",
@@ -622,6 +642,10 @@ def main() -> None:
         tf32_matmul=args.tf32_matmul,
         use_fused_adamw=args.use_fused_adamw,
         torch_compile_mode=args.torch_compile_mode,
+        activation_checkpointing=args.activation_checkpointing,
+        use_8bit_adamw=args.use_8bit_adamw,
+        use_flex_attention=args.use_flex_attention,
+        use_triton_kernels=args.use_triton_kernels,
     )
 
     result = run_benchmark(config)
