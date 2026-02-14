@@ -35,16 +35,16 @@ The tokenizer operates on raw bytes (base vocab = 256 byte values) and iterative
 
 ## model.py — GPT decoder-only transformer
 
-A standard GPT-2-style decoder-only transformer. Default: 6 layers, 6 heads, 384 embedding dim (13.77M params).
+A LLaMA-style decoder-only transformer with RoPE. Default: 6 layers, 6 heads, 384 embedding dim.
 
 ### Architecture
 
 ```
 Input tokens (B, T)
-  -> wte (token embedding) + wpe (learned positional embedding)
+  -> wte (token embedding)
   -> Dropout
   -> N x Block:
-       -> LayerNorm -> CausalSelfAttention -> residual add
+       -> LayerNorm -> CausalSelfAttention (with RoPE on Q/K) -> residual add
        -> LayerNorm -> MLP (Linear 4x expand -> GELU -> Linear project back) -> residual add
   -> LayerNorm
   -> lm_head (linear projection to vocab_size)
@@ -52,9 +52,14 @@ Input tokens (B, T)
 
 **Weight tying:** `lm_head.weight` is shared with `wte.weight` (reduces params).
 
+**Rotary Position Embeddings (RoPE):**
+- `precompute_rope_freqs()`: precomputes cos/sin tables of shape `(seq_len, head_dim//2)` using `theta=10000.0`.
+- `apply_rotary_emb()`: splits Q/K into even/odd pairs and applies rotation via real cos/sin arithmetic.
+- Stored as buffers `rope_cos`/`rope_sin` on the model (zero learnable parameters). Sliced to `[:T]` at each forward pass.
+
 **CausalSelfAttention:**
 - Single `c_attn` linear projects to Q, K, V concatenated (3 * n_embd).
-- Splits into `n_head` heads, applies scaled dot-product attention with a pre-computed lower-triangular causal mask.
+- Splits into `n_head` heads, applies RoPE to Q and K, then uses `F.scaled_dot_product_attention(is_causal=True)` (enables flash attention).
 - Output projection `c_proj` with residual dropout.
 
 **Initialization:**

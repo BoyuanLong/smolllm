@@ -10,6 +10,42 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def precompute_rope_freqs(
+    head_dim: int, seq_len: int, theta: float = 10000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute cos/sin tables for RoPE.
+
+    Returns (cos, sin) each of shape (seq_len, head_dim // 2).
+    """
+    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    t = torch.arange(seq_len, dtype=torch.float32)
+    angles = torch.outer(t, freqs)  # (seq_len, head_dim // 2)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rotary_emb(
+    xq: torch.Tensor, xk: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply rotary positional embeddings to query and key tensors.
+
+    Args:
+        xq: Query tensor of shape (B, n_head, T, head_dim)
+        xk: Key tensor of shape (B, n_head, T, head_dim)
+        cos: Cosine table of shape (T, head_dim // 2)
+        sin: Sine table of shape (T, head_dim // 2)
+    """
+    # cos/sin: (T, head_dim//2) -> (1, 1, T, head_dim//2)
+    cos = cos.unsqueeze(0).unsqueeze(0)
+    sin = sin.unsqueeze(0).unsqueeze(0)
+
+    # Split into even/odd pairs, rotate, interleave back
+    xq1, xq2 = xq.float()[..., ::2], xq.float()[..., 1::2]
+    xk1, xk2 = xk.float()[..., ::2], xk.float()[..., 1::2]
+
+    xq_out = torch.stack([xq1 * cos - xq2 * sin, xq1 * sin + xq2 * cos], dim=-1).flatten(-2)
+    xk_out = torch.stack([xk1 * cos - xk2 * sin, xk1 * sin + xk2 * cos], dim=-1).flatten(-2)
+    return xq_out.type_as(xq), xk_out.type_as(xk)
+
 
 @dataclass
 class GPTConfig:
@@ -36,35 +72,28 @@ class CausalSelfAttention(nn.Module):
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
 
-        self.attn_dropout = nn.Dropout(config.dropout)
         self.resid_dropout = nn.Dropout(config.dropout)
         self.n_head = config.n_head
         self.n_embd = config.n_embd
         self.dropout = config.dropout
 
-        # causal mask
-        self.register_buffer(
-            "mask",
-            torch.tril(torch.ones(config.block_size, config.block_size)).view(
-                1, 1, config.block_size, config.block_size
-            ),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
         B, T, C = x.size()
 
         # calculate query, key, values for all heads in batch
         q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
 
-        # causal self-attention using scaled dot product
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-        att = att.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
-        att = F.softmax(att, dim=-1)
-        att = self.attn_dropout(att)
-        y = att @ v
+        # apply rotary positional embeddings to Q and K
+        q, k = apply_rotary_emb(q, k, rope_cos, rope_sin)
+
+        # causal self-attention via flash attention
+        y = F.scaled_dot_product_attention(
+            q, k, v, is_causal=True,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
 
         # reassemble all head outputs
         y = y.transpose(1, 2).contiguous().view(B, T, C)
@@ -100,8 +129,8 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x))
+    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.ln_1(x), rope_cos, rope_sin)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -113,16 +142,21 @@ class GPT(nn.Module):
         super().__init__()
         self.config = config
 
+        head_dim = config.n_embd // config.n_head
         self.transformer = nn.ModuleDict(
             dict(
                 wte=nn.Embedding(config.vocab_size, config.n_embd),
-                wpe=nn.Embedding(config.block_size, config.n_embd),
                 drop=nn.Dropout(config.dropout),
                 h=nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
                 ln_f=nn.LayerNorm(config.n_embd, bias=config.bias),
             )
         )
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+
+        # RoPE cos/sin buffers (not learned parameters)
+        rope_cos, rope_sin = precompute_rope_freqs(head_dim, config.block_size)
+        self.register_buffer("rope_cos", rope_cos)
+        self.register_buffer("rope_sin", rope_sin)
 
         # weight tying
         self.transformer.wte.weight = self.lm_head.weight
@@ -136,12 +170,9 @@ class GPT(nn.Module):
 
         print(f"Model parameters: {self.get_num_params() / 1e6:.2f}M")
 
-    def get_num_params(self, non_embedding: bool = True) -> int:
+    def get_num_params(self) -> int:
         """Return the number of parameters in the model."""
-        n_params = sum(p.numel() for p in self.parameters())
-        if non_embedding:
-            n_params -= self.transformer.wpe.weight.numel()
-        return n_params
+        return sum(p.numel() for p in self.parameters())
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -166,15 +197,15 @@ class GPT(nn.Module):
         B, T = idx.size()
         assert T <= self.config.block_size, f"Sequence length {T} exceeds block size {self.config.block_size}"
 
-        # Embeddings
-        pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
-        tok_emb = self.transformer.wte(idx)
-        pos_emb = self.transformer.wpe(pos)
-        x = self.transformer.drop(tok_emb + pos_emb)
+        # Token embeddings (no positional embeddings — RoPE is applied in attention)
+        x = self.transformer.drop(self.transformer.wte(idx))
+
+        # Slice RoPE tables for current sequence length
+        rope_cos, rope_sin = self.rope_cos[:T], self.rope_sin[:T]
 
         # Transformer blocks
         for block in self.transformer.h:
-            x = block(x)
+            x = block(x, rope_cos, rope_sin)
 
         # Final layer norm
         x = self.transformer.ln_f(x)
