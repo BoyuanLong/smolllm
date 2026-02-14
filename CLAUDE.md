@@ -31,32 +31,18 @@ uv run python -m smolllm.train --num_shards 1
 # Run tests
 uv run pytest tests/ -v
 
-# Benchmark training performance (for optimization)
-uv run python -m smolllm.benchmark --output baseline.json
+# Mid-training (Supervised Fine-tuning)
+# Download SFT datasets (including identity_conversations.jsonl)
+uv run python -m smolllm.prepare_sft_data --output_dir data/sft
 
-# Compare benchmark results
-uv run python -m smolllm.benchmark --compare baseline.json optimized.json
+# Fine-tune from a pretrained checkpoint
+uv run python -m smolllm.mid_train --checkpoint_path checkpoints/best_model.pt
 
-# Train with optimization flags
-uv run python -m smolllm.train --cudnn-benchmark --tf32-matmul --use-fused-adamw
-```
+# Or use the convenience script
+./mid_train.sh
 
-## Performance Optimization
-
-For iterative training speed optimization, see **[docs/OPTIMIZATION_WORKFLOW.md](docs/OPTIMIZATION_WORKFLOW.md)**.
-
-Key tools:
-- `smolllm/benchmark.py` - Quick (2-5 min) reproducible performance measurements
-- Optimization flags in `train.py`: `--cudnn-benchmark`, `--tf32-matmul`, `--use-fused-adamw`, `--torch-compile-mode`
-
-Typical workflow:
-1. Run baseline: `uv run python -m smolllm.benchmark --output baseline.json`
-2. Test optimization: `uv run python -m smolllm.benchmark --cudnn-benchmark --output optimized.json`
-3. Compare: `uv run python -m smolllm.benchmark --compare baseline.json optimized.json`
-4. Validate: `uv run pytest tests/ -v && uv run python -m smolllm.train --max_iters 500`
-5. Commit if improvement ≥ 2%, revert otherwise
-
-See the workflow guide for detailed optimization opportunities and best practices.
+# Default SFT config: batch_size=16, total_batch_size=8192 tokens,
+# learning_rate=1e-4 (lower than pretraining), max_iters=10000
 ```
 
 ## Model Architecture
@@ -82,4 +68,23 @@ Model dimensions are derived from 4 knobs:
 
 ## Data
 
+### Pretraining Data
+
 Uses the `karpathy/fineweb-edu-100b-shuffle` dataset from Hugging Face. Data is downloaded to `data/` directory as parquet files.
+
+### Mid-training (SFT) Data
+
+Supervised fine-tuning uses a task mixture of conversational and instruction-following datasets:
+
+**Training mixture (848K examples):**
+- SmolTalk: 460K general conversation examples
+- MMLU (auxiliary_train): 100K multiple choice problems (ARC, MC_TEST, OBQA, RACE)
+- GSM8K: 8K math reasoning problems with calculator tool use
+- identity_conversations.jsonl: 1K synthetic identity conversations (2 epochs = 2K)
+- SimpleSpelling: 200K spelling examples ("spell the word X")
+- SpellingBee: 80K character counting ("how many 'r' in 'strawberry'")
+
+**Validation mixture (~39K examples):**
+- SmolTalk test: 24K examples
+- MMLU test: 5.2K examples (subset to match train ratio)
+- GSM8K test: 420 examples (subset to match train ratio)
