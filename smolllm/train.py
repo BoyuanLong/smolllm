@@ -112,7 +112,12 @@ class LatencyTracker:
             "total": RunningAverage(window_size),
         }
 
-    def timer(self) -> Timer:
+    def timer(self, sync: bool = False) -> Timer:
+        """Create a timer. Only syncs GPU when sync=True to avoid overhead."""
+        return Timer(sync_gpu=sync and self.sync_gpu, device=self.device)
+
+    def total_timer(self) -> Timer:
+        """Create a timer that syncs GPU for accurate total measurement."""
         return Timer(sync_gpu=self.sync_gpu, device=self.device)
 
     def update(self, name: str, elapsed: float) -> None:
@@ -365,7 +370,7 @@ def get_lr(it: int, config: TrainConfig) -> float:
 
     # cosine decay
     decay_ratio = (it - config.warmup_iters) / (lr_decay_iters - config.warmup_iters)
-    coeff = 0.5 * (1.0 + torch.cos(torch.tensor(torch.pi * decay_ratio)))
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return config.min_lr + coeff * (config.learning_rate - config.min_lr)
 
 
@@ -704,7 +709,7 @@ def train(config: TrainConfig) -> None:
 
     with profiler_context:
         for iter_num in range(config.max_iters):
-            with latency.timer() as total_timer:
+            with latency.total_timer() as total_timer:
                 # Update learning rate
                 lr = get_lr(iter_num, config)
                 for param_group in optimizer.param_groups:
@@ -712,11 +717,11 @@ def train(config: TrainConfig) -> None:
 
                 # Gradient accumulation loop
                 optimizer.zero_grad(set_to_none=True)
-                accum_loss = 0.0
+                # Accumulate loss on GPU to avoid per-step CPU-GPU sync
+                accum_loss_tensor = torch.zeros(1, device=device)
                 data_time = 0.0
                 forward_time = 0.0
                 backward_time = 0.0
-                loss_item_time = 0.0
 
                 for micro_step in range(grad_accum_steps):
                     # Data loading
@@ -739,19 +744,16 @@ def train(config: TrainConfig) -> None:
                             scaled_loss.backward()
                     backward_time += t.elapsed
 
-                    # Loss sync (forces GPU sync)
-                    with latency.timer() as t:
-                        accum_loss += loss.item()
-                    loss_item_time += t.elapsed
+                    # Accumulate loss on GPU (no CPU sync)
+                    accum_loss_tensor += loss.detach()
 
                 # Update timing averages
                 latency.update("data", data_time)
                 latency.update("forward", forward_time)
                 latency.update("backward", backward_time)
-                latency.update("loss_item", loss_item_time)
 
-                # Average loss over accumulation steps
-                accum_loss = accum_loss / grad_accum_steps
+                # Average loss on GPU
+                accum_loss_tensor = accum_loss_tensor / grad_accum_steps
 
                 # Gradient clipping
                 with latency.timer() as t:
@@ -760,12 +762,7 @@ def train(config: TrainConfig) -> None:
                     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 latency.update("clip_grad", t.elapsed)
 
-                # NaN/Inf check (before optimizer step to preserve clean weights)
-                if stability_monitor.check_nan(accum_loss, grad_norm, iter_num) and config.nan_abort:
-                    logger.info(f"Aborting training at iter {iter_num} due to NaN/Inf")
-                    break
-
-                # Optimizer step
+                # Optimizer step (before loss sync to let GPU work)
                 with latency.timer() as t:
                     if scaler is not None:
                         scaler.step(optimizer)
@@ -773,6 +770,14 @@ def train(config: TrainConfig) -> None:
                     else:
                         optimizer.step()
                 latency.update("optimizer", t.elapsed)
+
+                # Sync loss to CPU (deferred - allows overlap with optimizer step)
+                accum_loss = accum_loss_tensor.item()
+
+                # NaN/Inf check
+                if stability_monitor.check_nan(accum_loss, grad_norm, iter_num) and config.nan_abort:
+                    logger.info(f"Aborting training at iter {iter_num} due to NaN/Inf")
+                    break
 
             latency.update("total", total_timer.elapsed)
 
@@ -821,11 +826,11 @@ def train(config: TrainConfig) -> None:
                 # Log detailed timing breakdown
                 timing = latency.get_summary()
                 total_ms = timing["total"]
-                accounted = timing['data'] + timing['forward'] + timing['backward'] + timing['loss_item'] + timing['clip_grad'] + timing['optimizer']
+                accounted = timing['data'] + timing['forward'] + timing['backward'] + timing['clip_grad'] + timing['optimizer']
                 other_ms = total_ms - accounted
                 logger.info(
                     f"  time: data {timing['data']:.1f} | fwd {timing['forward']:.1f} | "
-                    f"bwd {timing['backward']:.1f} | loss_sync {timing['loss_item']:.1f} | "
+                    f"bwd {timing['backward']:.1f} | "
                     f"clip {timing['clip_grad']:.1f} | opt {timing['optimizer']:.1f} | "
                     f"other {other_ms:.1f} | total {total_ms:.1f}ms"
                 )
