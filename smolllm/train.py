@@ -257,7 +257,7 @@ class TrainConfig:
     n_layer: int = 6  # depth
     aspect_ratio: int = 64  # base_dim = n_layer * aspect_ratio
     head_dim: int = 64  # dimension per attention head
-    n_kv_head: int | None = None  # KV heads for GQA (None = same as n_head, i.e. MHA)
+    kv_ratio: int = 1  # Q-to-KV head ratio (1 = MHA, >1 = GQA)
     # training
     batch_size: int = 32  # device batch size
     total_batch_size: int = 16384  # total batch size in tokens (for gradient accumulation)
@@ -312,6 +312,11 @@ class TrainConfig:
     def n_head(self) -> int:
         """Number of query heads, derived from n_embd // head_dim."""
         return self.n_embd // self.head_dim
+
+    @property
+    def n_kv_head(self) -> int:
+        """Number of KV heads, derived from n_head // kv_ratio."""
+        return self.n_head // self.kv_ratio
 
     @property
     def tokens_per_batch(self) -> int:
@@ -540,9 +545,9 @@ def train(config: TrainConfig) -> None:
     # Log model info
     logger.info("-" * 70)
     logger.info("Model configuration:")
-    kv_head_info = f", KV heads: {config.n_kv_head}" if config.n_kv_head is not None else ""
+    kv_info = f", KV heads: {config.n_kv_head} ({config.kv_ratio}:1)" if config.kv_ratio > 1 else ""
     logger.info(f"  Depth: {config.n_layer}, Aspect ratio: {config.aspect_ratio}, Head dim: {config.head_dim}")
-    logger.info(f"  -> n_embd: {config.n_embd}, Q heads: {config.n_head}{kv_head_info}")
+    logger.info(f"  -> n_embd: {config.n_embd}, Q heads: {config.n_head}{kv_info}")
     logger.info(f"  Block size: {config.block_size}, Vocab size: {vocab_size:,}")
     logger.info(f"  Parameters: {model.get_num_params():,} ({model.get_num_params() / 1e6:.2f}M)")
     logger.info("-" * 70)
@@ -1001,7 +1006,7 @@ def main():
     parser.add_argument("--n_layer", type=int, default=6, help="Number of transformer layers (depth)")
     parser.add_argument("--aspect_ratio", type=int, default=64, help="Aspect ratio (base_dim = n_layer * aspect_ratio)")
     parser.add_argument("--head_dim", type=int, default=64, help="Dimension per attention head")
-    parser.add_argument("--n_kv_head", type=int, default=None, help="Number of KV heads for GQA (default: same as n_head)")
+    parser.add_argument("--kv_ratio", type=int, default=1, help="Q-to-KV head ratio (1 = MHA, >1 = GQA)")
     # Training args
     parser.add_argument("--batch_size", type=int, default=32, help="Device batch size")
     parser.add_argument("--total_batch_size", type=int, default=16384, help="Total batch size in tokens (for gradient accumulation)")
@@ -1052,7 +1057,7 @@ def main():
         n_layer=args.n_layer,
         aspect_ratio=args.aspect_ratio,
         head_dim=args.head_dim,
-        n_kv_head=args.n_kv_head,
+        kv_ratio=args.kv_ratio,
         batch_size=args.batch_size,
         total_batch_size=args.total_batch_size,
         learning_rate=args.learning_rate,

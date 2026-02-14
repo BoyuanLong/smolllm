@@ -83,6 +83,17 @@ class TestGQA:
 
         assert mha_none.get_num_params() == mha_explicit.get_num_params()
 
+    def test_train_config_derives_n_kv_head(self):
+        """TrainConfig should derive n_kv_head from n_head // kv_ratio."""
+        config = TrainConfig(n_layer=4, aspect_ratio=64, head_dim=64, kv_ratio=2)
+        assert config.n_head == 4
+        assert config.n_kv_head == 2
+
+    def test_train_config_kv_ratio_1_is_mha(self):
+        """kv_ratio=1 should give n_kv_head == n_head (MHA)."""
+        config = TrainConfig(n_layer=4, aspect_ratio=64, head_dim=64, kv_ratio=1)
+        assert config.n_kv_head == config.n_head
+
 
 class TestParamGroups:
     """Test parameter group construction."""
