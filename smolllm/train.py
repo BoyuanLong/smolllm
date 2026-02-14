@@ -256,6 +256,7 @@ class TrainConfig:
     block_size: int = 512  # max sequence length
     n_layer: int = 6  # depth
     n_head: int = 6
+    n_kv_head: int | None = None  # KV heads for GQA (None = same as n_head, i.e. MHA)
     n_embd: int = 384  # head_dim (64) * n_head (6)
     # training
     batch_size: int = 32  # device batch size
@@ -515,6 +516,7 @@ def train(config: TrainConfig) -> None:
         block_size=config.block_size,
         n_layer=config.n_layer,
         n_head=config.n_head,
+        n_kv_head=config.n_kv_head,
         n_embd=config.n_embd,
     )
     model = GPT(model_config).to(device)
@@ -527,7 +529,8 @@ def train(config: TrainConfig) -> None:
     # Log model info
     logger.info("-" * 70)
     logger.info("Model configuration:")
-    logger.info(f"  Layers: {config.n_layer}, Heads: {config.n_head}, Embed dim: {config.n_embd}")
+    kv_head_info = f", KV heads: {config.n_kv_head}" if config.n_kv_head is not None else ""
+    logger.info(f"  Layers: {config.n_layer}, Heads: {config.n_head}{kv_head_info}, Embed dim: {config.n_embd}")
     logger.info(f"  Block size: {config.block_size}, Vocab size: {vocab_size:,}")
     logger.info(f"  Parameters: {model.get_num_params():,} ({model.get_num_params() / 1e6:.2f}M)")
     logger.info("-" * 70)
@@ -986,6 +989,7 @@ def main():
     parser.add_argument("--n_layer", type=int, default=6, help="Number of transformer layers (depth)")
     parser.add_argument("--n_head", type=int, default=6, help="Number of attention heads")
     parser.add_argument("--n_embd", type=int, default=384, help="Embedding dimension (head_dim * n_head)")
+    parser.add_argument("--n_kv_head", type=int, default=None, help="Number of KV heads for GQA (default: same as n_head)")
     # Training args
     parser.add_argument("--batch_size", type=int, default=32, help="Device batch size")
     parser.add_argument("--total_batch_size", type=int, default=16384, help="Total batch size in tokens (for gradient accumulation)")
@@ -1035,6 +1039,7 @@ def main():
         block_size=args.block_size,
         n_layer=args.n_layer,
         n_head=args.n_head,
+        n_kv_head=args.n_kv_head,
         n_embd=args.n_embd,
         batch_size=args.batch_size,
         total_batch_size=args.total_batch_size,

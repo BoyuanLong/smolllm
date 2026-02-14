@@ -39,6 +39,51 @@ def monitor(small_model, train_config):
     return StabilityMonitor(small_model, train_config, logger)
 
 
+class TestGQA:
+    """Test Grouped Query Attention support."""
+
+    def test_gqa_forward_backward(self):
+        """GQA model (n_kv_head < n_head) should run forward and backward."""
+        config = GPTConfig(
+            vocab_size=280,
+            block_size=BLOCK_SIZE,
+            n_layer=2,
+            n_head=4,
+            n_kv_head=2,
+            n_embd=64,
+        )
+        model = GPT(config)
+        model.train()
+
+        x = torch.randint(0, 280, (2, BLOCK_SIZE))
+        y = torch.randint(0, 280, (2, BLOCK_SIZE))
+        _, loss = model(x, y)
+        loss.backward()
+
+        # Verify gradients exist
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                assert param.grad is not None, f"{name} has no gradient"
+
+    def test_gqa_fewer_params(self):
+        """GQA model should have fewer parameters than MHA with the same n_head."""
+        base = dict(vocab_size=280, block_size=BLOCK_SIZE, n_layer=2, n_embd=64, n_head=4)
+        mha_model = GPT(GPTConfig(**base))
+        gqa_model = GPT(GPTConfig(**base, n_kv_head=2))
+
+        mha_params = mha_model.get_num_params()
+        gqa_params = gqa_model.get_num_params()
+        assert gqa_params < mha_params, f"GQA ({gqa_params}) should have fewer params than MHA ({mha_params})"
+
+    def test_mha_default(self):
+        """n_kv_head=None should behave as standard MHA (same param count as n_kv_head=n_head)."""
+        base = dict(vocab_size=280, block_size=BLOCK_SIZE, n_layer=2, n_embd=64, n_head=4)
+        mha_none = GPT(GPTConfig(**base, n_kv_head=None))
+        mha_explicit = GPT(GPTConfig(**base, n_kv_head=4))
+
+        assert mha_none.get_num_params() == mha_explicit.get_num_params()
+
+
 class TestParamGroups:
     """Test parameter group construction."""
 

@@ -33,7 +33,14 @@ uv run pytest tests/ -v
 
 ## Model Architecture
 
-LLaMA-style decoder-only transformer with RoPE. No bias terms in any linear layers or layer norms, and no dropout anywhere — following modern LLM best practices for pretraining.
+LLaMA-style decoder-only transformer following modern LLM best practices:
+
+- **Positional encoding:** RoPE (rotary positional embeddings)
+- **Normalization:** Parameterless `F.rms_norm` (no learnable scale/bias)
+- **Activation:** ReLU² (`F.relu(x).square()`) in the MLP
+- **No bias** in any linear layers
+- **No dropout** anywhere
+- **Weight tying** between token embeddings and LM head
 
 ## Data
 

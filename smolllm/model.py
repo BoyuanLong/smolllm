@@ -55,35 +55,46 @@ class GPTConfig:
     block_size: int = 256  # maximum sequence length
     n_layer: int = 6
     n_head: int = 6
+    n_kv_head: int | None = None  # KV heads for GQA (None = same as n_head, i.e. MHA)
     n_embd: int = 384
 
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention."""
+    """Multi-head causal self-attention with Grouped Query Attention (GQA) support."""
 
     def __init__(self, config: GPTConfig):
         super().__init__()
         assert config.n_embd % config.n_head == 0
 
-        # key, query, value projections for all heads in a batch
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=False)
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head if config.n_kv_head is not None else config.n_head
+        assert config.n_head % self.n_kv_head == 0, "n_head must be divisible by n_kv_head"
+        self.n_rep = self.n_head // self.n_kv_head
+        self.head_dim = config.n_embd // config.n_head
+        self.n_embd = config.n_embd
+
+        # separate Q, K, V projections (K/V may be smaller for GQA)
+        self.q_proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
+        self.k_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(config.n_embd, self.n_kv_head * self.head_dim, bias=False)
         # output projection
         self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=False)
-
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
 
     def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
         B, T, C = x.size()
 
-        # calculate query, key, values for all heads in batch
-        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
-        q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
-        k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
-        v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
+        # project to Q, K, V
+        q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
 
         # apply rotary positional embeddings to Q and K
         q, k = apply_rotary_emb(q, k, rope_cos, rope_sin)
+
+        # expand KV heads to match Q heads for GQA
+        if self.n_rep > 1:
+            k = k.unsqueeze(2).expand(B, self.n_kv_head, self.n_rep, T, self.head_dim).reshape(B, self.n_head, T, self.head_dim)
+            v = v.unsqueeze(2).expand(B, self.n_kv_head, self.n_rep, T, self.head_dim).reshape(B, self.n_head, T, self.head_dim)
 
         # causal self-attention via flash attention
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)

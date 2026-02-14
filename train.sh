@@ -11,6 +11,7 @@ DEPTH=${DEPTH:-6}                          # number of transformer layers (n_lay
 ASPECT_RATIO=${ASPECT_RATIO:-64}           # base_dim = DEPTH * ASPECT_RATIO, then rounded up to HEAD_DIM multiple
 HEAD_DIM=${HEAD_DIM:-128}                   # dimension per attention head
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-512}            # context length (block_size)
+N_KV_HEAD=${N_KV_HEAD:-}                   # KV heads for GQA (empty = MHA, same as n_head)
 
 # Training
 NUM_ITERATIONS=${NUM_ITERATIONS:-5000}     # max training iterations
@@ -31,7 +32,7 @@ echo "VOCAB_SIZE: $VOCAB_SIZE"
 echo "SKIP_TOKENIZER: $SKIP_TOKENIZER"
 echo ""
 echo "Model: depth=$DEPTH, aspect_ratio=$ASPECT_RATIO, head_dim=$HEAD_DIM"
-echo "  -> n_head=$N_HEAD, n_embd=$N_EMBD, max_seq_len=$MAX_SEQ_LEN"
+echo "  -> n_head=$N_HEAD, n_kv_head=${N_KV_HEAD:-$N_HEAD} (${N_KV_HEAD:+GQA}${N_KV_HEAD:-MHA}), n_embd=$N_EMBD, max_seq_len=$MAX_SEQ_LEN"
 echo "Training: num_iterations=$NUM_ITERATIONS, total_batch_size=$TOTAL_BATCH_SIZE, device_batch_size=$DEVICE_BATCH_SIZE"
 echo "Eval: core_interval=$CORE_INTERVAL, bpb_interval=$BPB_INTERVAL"
 echo "Stability: loss_spike_threshold=$LOSS_SPIKE_THRESHOLD"
@@ -62,6 +63,7 @@ uv run python -m smolllm.train \
     --batch_size "$DEVICE_BATCH_SIZE" \
     --core_interval "$CORE_INTERVAL" \
     --bpb_interval "$BPB_INTERVAL" \
-    --loss_spike_threshold "$LOSS_SPIKE_THRESHOLD"
+    --loss_spike_threshold "$LOSS_SPIKE_THRESHOLD" \
+    ${N_KV_HEAD:+--n_kv_head "$N_KV_HEAD"}
 
 echo "=== Training complete ==="
